@@ -382,24 +382,25 @@ static inline uint8_t abs8(int x)
 
 void norme_gradient_L1_8bits(uint8_t *out, const uint8_t *in, int idim, int jdim)
 {
-    for (int i = 0; i < IDIM; i++) {
+    /* utilise idim/jdim (l'ancienne version ignorait ses arguments et utilisait IDIM/JDIM) */
+    for (int i = 0; i < idim; i++) {
 
         int im = (i > 0) ? i - 1 : 0;
-        int ip = (i < IDIM - 1) ? i + 1 : IDIM - 1;
+        int ip = (i < idim - 1) ? i + 1 : idim - 1;
 
-        for (int j = 0; j < JDIM; j++) {
+        for (int j = 0; j < jdim; j++) {
 
             int jm = (j > 0) ? j - 1 : 0;
-            int jp = (j < JDIM - 1) ? j + 1 : JDIM - 1;
+            int jp = (j < jdim - 1) ? j + 1 : jdim - 1;
 
-            int dx = (int)in[i * JDIM + jp] - (int)in[i * JDIM + jm];
-            int dy = (int)in[ip * JDIM + j] - (int)in[im * JDIM + j];
+            int dx = (int)in[i * jdim + jp] - (int)in[i * jdim + jm];
+            int dy = (int)in[ip * jdim + j] - (int)in[im * jdim + j];
 
-            uint16_t g = abs8(dx) + abs8(dy);
+            int g = abs8(dx) + abs8(dy);
 
             if (g > 255) g = 255;
 
-            out[i * JDIM + j] = (uint8_t)g;
+            out[i * jdim + j] = (uint8_t)g;
         }
     }
 }
@@ -564,7 +565,7 @@ void gaussian_blur_15x15_stream_8bits_band(
                 jdim
             );
         } else {
-            memset(row_buf[k], 0, jdim * sizeof(uint16_t));
+            memset(row_buf[k], 0, jdim * sizeof(uint8_t));   /* row_buf est uint8_t (ancien : sizeof(uint16_t) -> débordement) */
         }
     }
 
@@ -589,7 +590,7 @@ void gaussian_blur_15x15_stream_8bits_band(
                 jdim
             );
         } else {
-            memset(row_buf[ind_ker], 0, jdim * sizeof(uint16_t));
+            memset(row_buf[ind_ker], 0, jdim * sizeof(uint8_t));
         }
 
         ind_ker = (ind_ker + 1) % KERNEL_SIZE;

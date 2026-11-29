@@ -328,12 +328,25 @@ void log_push_gps(const GpsFix &f)
     push(&r, sizeof(r));
 }
 
-void log_push_vision(uint16_t t16, int16_t theta, int16_t tx, int16_t ty, int16_t div, uint8_t cost)
+void log_push_vision(const VisionMeas &m)
 {
     RecVision r;
-    r.type = REC_VISION;
-    r.t16 = t16;
-    r.theta = theta; r.tx = tx; r.ty = ty; r.div = div;
-    r.cost = cost;
+    r.type     = REC_VISION;
+    r.t16      = (uint16_t)m.t_est_ms;
+    r.t_rx16   = (uint16_t)m.t_rx_ms;
+    r.frame_id = m.frame_id;
+    r.theta    = m.theta_q16;
+    r.tx       = m.tx_q8;
+    r.ty       = m.ty_q8;
+    r.div      = m.div_q13;
+    r.flags    = m.flags;
+    r.n_iter   = m.n_iter;
+    r.uniq     = m.uniq_q8;
+    r.cost     = m.cost_q8;
+    r.gain     = m.gain_q8;
+    r.h_tx     = m.h_tx_k;
+    r.h_ty     = m.h_ty_k;
+    r.n_valid  = m.n_valid;
+    r.fmt      = m.fmt;
     push(&r, sizeof(r));
 }

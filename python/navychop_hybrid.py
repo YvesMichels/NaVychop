@@ -3,12 +3,16 @@
 """
 navychop_hybrid.py - Outil d'aide a l'hybridation multi-capteurs (Navychop)
 
-Entrees : les CSV issus de decode_logs.py (dans un meme dossier)
+Entrees : les CSV issus de decode_logs.py / navychop_tool.py (dans un meme dossier)
     logs_fast.csv    t, qw,qx,qy,qz, altitude, ...          (25 Hz)
     logs_acc.csv     t, a_x,a_y,a_z                         (~8 Hz, repere IMU, m/s2 lineaire)
     logs_mag.csv     t, mag_x,mag_y,mag_z                   (~1 Hz, repere IMU, uT)
     logs_vision.csv  t, theta, tx, ty, div, cost            (~8 Hz, mouvement entre 2 images)
+                     + (format v3) frame_id, t_rx, theta_rad, uniq, n_valid, gain, flags, n_iter, ...
+                     theta en rad x 256, tx/ty en px ; t = instant de capture estime
     logs_gps.csv     (ignore pour l'instant)
+Les colonnes de qualite (cost, uniq, n_valid, ...) sont facultatives : absentes (anciens logs / trame
+vision v1), les controles qui en dependent sont simplement sautes.
 
 Ce que fait l'outil
     1. Synchronisation : rotation du gyro (quaternion GRV) entre 2 images successives
@@ -22,7 +26,13 @@ Ce que fait l'outil
        (= information de translation, la seule que la vision apporte en plus du gyro).
     5. Controles complementaires : coherence magnetometre / quaternion (derive en cap),
        bruit du barometre, correlation flux derote / vitesse issue de l'accelerometre.
-    6. Exports : CSV enrichi, rapport JSON (parametres a reporter dans le code embarque)
+    6. Coherence de la vision avec les autres capteurs (format v3) :
+       - qualite annoncee par la vision (cost, uniq, n_valid, convergence) vs residu reel par rapport au
+         gyro : pouvoir discriminant (AUC) et seuil de rejet propose ;
+       - latence de reception, trames perdues ;
+       - zoom (div) vs vitesse le long de l'axe optique (accelerometre) et vitesse verticale baro ;
+       - synthese OK / ATTENTION (seuils indicatifs).
+    7. Exports : CSV enrichi, rapport JSON (parametres a reporter dans le code embarque)
        et figures PNG.
 
 Usage :
@@ -58,11 +68,19 @@ AXES = AXES_PRIOR
 # Chargement
 # ----------------------------------------------------------------------------
 def find_csv(folder, key):
-    """Trouve <prefixe>logs_<key>.csv (tolere un prefixe ajoute par un telechargement)."""
-    c = sorted(glob.glob(os.path.join(folder, f"*logs_{key}.csv")))
+    """Trouve <prefixe>logs_<key>.csv ou <nom>_<key>.csv (decode_logs.py) ; le plus recent si plusieurs."""
+    c = glob.glob(os.path.join(folder, f"*logs_{key}.csv"))
+    if not c:
+        c = [p for p in glob.glob(os.path.join(folder, f"*_{key}.csv")) if "merged" not in p]
     if not c:
         raise FileNotFoundError(f"logs_{key}.csv introuvable dans {folder}")
+    c.sort(key=os.path.getmtime, reverse=True)
+    if len(c) > 1:
+        print(f"[{key}] plusieurs fichiers, utilise le plus recent : {os.path.basename(c[0])}")
     return c[0]
+
+
+OPT_VISION_COLS = ["div", "cost", "frame_id", "t_rx", "uniq", "n_valid", "gain", "flags", "n_iter"]
 
 
 def load(folder):
@@ -70,6 +88,10 @@ def load(folder):
     f = d["fast"]
     f = f[np.r_[True, np.diff(f.t.values) > 1e-6]].reset_index(drop=True)  # temps strictement croissants
     d["fast"] = f
+    v = d["vision"]
+    for c in OPT_VISION_COLS:                      # colonnes absentes (anciens logs) -> NaN
+        if c not in v.columns:
+            v[c] = np.nan
     return d
 
 
@@ -81,11 +103,20 @@ def attitude(fast):
     return Slerp(fast.t.values, R), fast.t.values
 
 
-def regularize_times(tv):
-    """Les dates de reception sont quantifiees par la boucle (40 ms). Ajuste t_k = t0 + k*T."""
+def regularize_times(tv, fid=None):
+    """Ajuste t_k = t0 + k*T. k = numero d'image : frame_id deroule (16 bits) si disponible et coherent,
+    sinon arrondi de (t - t0)/T (detecte les images perdues)."""
     dt = np.diff(tv)
     T = np.median(dt)
-    k = np.round((tv - tv[0]) / T)               # numero d'image (detecte les images perdues)
+    k = np.round((tv - tv[0]) / T)
+    if fid is not None and len(fid) > 3 and np.all(np.isfinite(fid)):
+        f = np.asarray(fid, float)                       # deroulement 16 bits (np.unwrap(period=) exige numpy >= 1.21)
+        f = f + 65536.0 * np.cumsum(np.r_[0, np.diff(f) < -32768])
+        kk = f - f[0]
+        if np.all(np.diff(kk) > 0):
+            Tf = np.polyfit(kk, tv, 1)[0]
+            if 0.7 * T < Tf < 1.3 * T:           # compteur coherent avec la cadence observee
+                k = kk
     A = np.c_[np.ones_like(k), k]
     t0, Tf = np.linalg.lstsq(A, tv, rcond=None)[0]
     return t0 + Tf * k, Tf, k
@@ -216,8 +247,132 @@ def lowpass_v_from_acc(S, tf, acc, fc=0.3):
 
 
 # ----------------------------------------------------------------------------
+# Coherence de la vision avec les autres capteurs
+# ----------------------------------------------------------------------------
+def auc_bad_high(x, bad):
+    """Probabilite qu'une image aberrante ait un indicateur x plus grand qu'une image saine (0.5 = inutile)."""
+    from scipy.stats import rankdata
+    r = rankdata(x)
+    nb, ng = bad.sum(), (~bad).sum()
+    return float((r[bad].sum() - nb * (nb + 1) / 2) / (nb * ng))
+
+
+def quality_vs_residual(vis, res, thr, move):
+    """Les indicateurs de qualite de la vision predisent-ils les images dont le residu / gyro est aberrant ?
+    x est oriente 'grand = mauvais'. Seuil propose : plus grande valeur de x gardant >= 95 % d'images saines."""
+    from scipy.stats import spearmanr
+    z = np.max(np.abs(res) / thr, axis=1)                 # > 1 : au moins un canal aberrant
+    bad_all = z > 1
+    feats = {"cost": (vis["cost"].values, +1), "uniq": (vis["uniq"].values, +1),
+             "n_valid": (vis["n_valid"].values, -1), "n_iter": (vis["n_iter"].values, +1),
+             "non_converge": (1.0 - (vis["flags"].values.astype(float) % 2), +1)}
+    out = {}
+    for name, (x, sgn) in feats.items():
+        x = x * sgn
+        m = move & np.isfinite(x)
+        if m.sum() < 30:
+            out[name] = None; continue
+        bad = bad_all[m]
+        if bad.sum() < 5 or (~bad).sum() < 5:
+            out[name] = {"n": int(m.sum()), "remarque": "trop peu d'images aberrantes (ou saines) pour conclure"}; continue
+        xm = x[m]
+        e = {"n": int(m.sum()), "aberrantes_pct": round(float(100 * bad.mean()), 1),
+             "AUC": round(auc_bad_high(xm, bad), 2),
+             "spearman_vs_residu": round(float(spearmanr(xm, z[m])[0]), 2)}
+        if name != "non_converge" and len(np.unique(xm)) > 5:
+            o = np.argsort(xm, kind="stable")
+            good_cum = np.cumsum(~bad[o]) / np.arange(1, len(o) + 1)
+            ok = np.where((good_cum >= 0.95) & (np.arange(1, len(o) + 1) >= 20))[0]
+            if len(ok):
+                i = ok[-1]
+                e["seuil_propose"] = round(float(sgn * xm[o][i]), 3)
+                e["images_gardees_pct"] = round(float(100 * (i + 1) / len(o)), 1)
+        else:
+            e["aberrantes_pct_si_x=1"] = round(float(100 * bad[xm > 0.5].mean()), 1) if (xm > 0.5).any() else None
+        out[name] = e
+    # taux d'images saines par quintile de cout (lecture directe de l'utilite du cout)
+    bins = None
+    x = vis["cost"].values
+    m = move & np.isfinite(x)
+    if m.sum() >= 50:
+        qs = np.quantile(x[m], np.linspace(0, 1, 6))
+        qs[-1] += 1e-9
+        bins = []
+        for a, b in zip(qs[:-1], qs[1:]):
+            s_ = m & (x >= a) & (x < b)
+            bins.append({"cost_de": round(float(a), 3), "a": round(float(b), 3), "n": int(s_.sum()),
+                         "saines_pct": round(float(100 * (~bad_all[s_]).mean()), 1)})
+    return out, bins, z
+
+
+def timing_check(vis, tv_raw, tv, kimg, T):
+    rep = {"periode_ms": round(1e3 * float(T), 2),
+           "images_perdues_estimees": int(kimg[-1] - len(kimg) + 1),
+           "gigue_instant_vs_cadence_ms_rms": round(float(1e3 * np.std(tv_raw - tv)), 2)}
+    lat = (vis["t_rx"].values - vis["t"].values) * 1e3
+    lat = lat[np.isfinite(lat)]
+    if len(lat):
+        rep["latence_capture_reception_ms"] = {"moy": round(float(lat.mean()), 1), "std": round(float(lat.std()), 1),
+                                               "max": round(float(lat.max()), 1)}
+    return rep, lat
+
+
+def div_check(vis, tv, fast, ta, vacc, vIMU, inlier):
+    """Zoom (div) vs vitesse le long de l'axe optique (axe z IMU), vitesse verticale accel et derivee du baro."""
+    from scipy.stats import spearmanr
+    div = vis["div"].values.astype(float)
+    if not np.isfinite(div).sum() > 30 or np.nanstd(div) < 1e-9:
+        return None, None
+    tf_ = fast.t.values
+    w = max(1, int(0.5 / np.median(np.diff(tf_))))
+    a_s = np.convolve(fast.altitude.values, np.ones(w) / w, mode="same")
+    dalt = np.interp(tv, tf_, np.gradient(a_s, tf_))
+    vz_e = np.interp(tv, ta, vacc[:, 2])
+    cand = {"vitesse_axe_z_IMU(acc)": vIMU[:, 2], "vitesse_verticale_terre(acc)": vz_e, "d(altitude_baro)/dt": dalt}
+    rep = {}
+    for nm, v in cand.items():
+        r = {}
+        for lab, m in (("toutes", np.isfinite(div)), ("saines", np.isfinite(div) & inlier)):
+            if m.sum() > 20:
+                r[lab] = round(float(spearmanr(div[m], v[m])[0]), 2)
+        rep[nm] = r
+    return rep, cand
+
+
+def synthese(rep):
+    """Verdicts indicatifs (seuils empiriques a ajuster avec l'experience)."""
+    L = []
+    def add(ok, nom, detail): L.append(("OK" if ok else "ATTENTION", nom, detail))
+    ve = rep["variance_expliquee_par_gyro_images_retenues"]
+    add(min(ve.values()) > 0.7, "vision coherente avec le gyro (variance expliquee > 0.7)", ve)
+    tau = rep["retard_vision_vs_gyro_s"]
+    add(abs(tau) <= 0.03, "datation : retard residuel vision/gyro |tau| <= 30 ms", f"{tau*1e3:.0f} ms")
+    add(rep["taux_image_entierement_utilisable_pct"] > 60, "images exploitables > 60 % (en mouvement)",
+        f'{rep["taux_image_entierement_utilisable_pct"]:.0f} %')
+    mg = rep["magnetometre"]
+    add(mg["norme_uT_std"] < 0.1 * mg["norme_uT_moy"], "magnetometre : norme stable (< 10 %)",
+        f'{mg["norme_uT_moy"]:.1f} +- {mg["norme_uT_std"]:.1f} uT')
+    add(mg["inclinaison_deg_std"] < 10, "magnetometre : inclinaison stable dans le repere GRV (< 10 deg)",
+        f'{mg["inclinaison_deg_std"]:.1f} deg')
+    add(rep["images_perdues_estimees"] <= 0.02 * max(1, rep["images_en_mouvement"]) + 2, "peu d'images perdues",
+        rep["images_perdues_estimees"])
+    q = rep.get("qualite_vision_vs_residu_gyro", {}).get("cost")
+    if q and "AUC" in q:
+        add(q["AUC"] > 0.65, "le cout de la vision discrimine les images aberrantes (AUC > 0.65)", q["AUC"])
+    return L
+
+
+# ----------------------------------------------------------------------------
 # Programme principal
 # ----------------------------------------------------------------------------
+def _js(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return str(o)
+
+
 def main(folder, out, show=True, axes=None):
     global AXES
     AXES = axes
@@ -226,7 +381,7 @@ def main(folder, out, show=True, axes=None):
     S, tf = attitude(d["fast"])
     vis = d["vision"].copy()
     tv_raw = vis.t.values
-    tv, T, kimg = regularize_times(tv_raw)
+    tv, T, kimg = regularize_times(tv_raw, vis["frame_id"].values)
     n_gap = int(kimg[-1] - len(kimg) + 1)
     Y = vis[CH].values
 
@@ -300,8 +455,19 @@ def main(folder, out, show=True, axes=None):
         "correlation_flux_derote_vs_vitesse_acc": corr_v.round(2).tolist(),
         "lignes": "lignes = tx,ty,theta ; colonnes = vitesse IMU x,y,z",
     }
+    q_rep, q_bins, zres = quality_vs_residual(vis, res, thr, move)
+    rep["qualite_vision_vs_residu_gyro"] = q_rep
+    if q_bins:
+        rep["taux_images_saines_par_quintile_de_cout"] = q_bins
+    t_rep, lat = timing_check(vis, tv_raw, tv, kimg, T)
+    rep["datation"] = t_rep
+    d_rep, d_cand = div_check(vis, tv, d["fast"], ta, vacc, vIMU, inlier)
+    if d_rep:
+        rep["zoom_div_correlation_spearman"] = d_rep
+    syn = synthese(rep)
+    rep["synthese"] = [{"statut": s_, "controle": n_, "valeur": v_} for s_, n_, v_ in syn]
     with open(os.path.join(out, "hybrid_report.json"), "w", encoding="utf-8") as fh:
-        json.dump(rep, fh, indent=2, ensure_ascii=False)
+        json.dump(rep, fh, indent=2, ensure_ascii=False, default=_js)
 
     out_df = vis.copy()
     out_df["t_reg"] = tv
@@ -314,12 +480,13 @@ def main(folder, out, show=True, axes=None):
         out_df[f"stuck_{n}"] = stuck[:, k].astype(int)
         out_df[f"ok_{n}"] = inl_ch[:, k].astype(int)
     out_df["quality"] = quality
+    out_df["res_norm_max"] = zres               # > 1 : residu aberrant par rapport au gyro
     out_df.to_csv(os.path.join(out, "vision_annotated.csv"), index=False)
 
     # --- 5) figures -----------------------------------------------------------------------
     t0 = tv[0]
     fig, ax = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
-    names = ["tx (px)", "ty (px)", "theta (deg)"]
+    names = ["tx (px)", "ty (px)", "theta (rad x256)"]
     for k in range(3):
         pred = P @ A[k]
         ax[k].plot(tv - t0, Y[:, k], ".", ms=3, color="tab:red", alpha=.5, label="vision (brut)")
@@ -353,10 +520,41 @@ def main(folder, out, show=True, axes=None):
     fig.suptitle("Magnetometre (repere terrestre du GRV), baro, vitesse verticale accel"); fig.tight_layout()
     fig.savefig(os.path.join(out, "fig3_mag_baro_acc.png"), dpi=130)
 
+    # fig4 : qualite annoncee par la vision, datation, zoom
+    fig, ax = plt.subplots(2, 2, figsize=(13, 8))
+    c = vis["cost"].values
+    m = np.isfinite(c)
+    if m.any():
+        ax[0, 0].scatter(c[m], zres[m], s=8, c=move[m], cmap="coolwarm")
+        ax[0, 0].axhline(1, color="r", ls="--"); ax[0, 0].set_yscale("log")
+        ax[0, 0].set_xlabel("cout vision"); ax[0, 0].set_ylabel("residu / seuil (gyro)")
+        ax[0, 0].set_title("Le cout predit-il l'erreur ? (rouge = en mouvement)")
+    else:
+        ax[0, 0].set_title("cout non disponible (trame v1 / ancien log)")
+    if q_bins:
+        ax[0, 1].bar(range(len(q_bins)), [b["saines_pct"] for b in q_bins])
+        ax[0, 1].set_xticks(range(len(q_bins)))
+        ax[0, 1].set_xticklabels([f'{b["cost_de"]:.2g}-{b["a"]:.2g}' for b in q_bins], rotation=20)
+        ax[0, 1].set_ylabel("images saines (%)"); ax[0, 1].set_xlabel("quintile de cout")
+        ax[0, 1].set_title("Taux d'images coherentes avec le gyro par quintile de cout")
+    if len(lat):
+        ax[1, 0].hist(lat, bins=40); ax[1, 0].set_xlabel("t_rx - t_capture (ms)")
+        ax[1, 0].set_title("Latence capture -> reception")
+    if d_cand is not None:
+        ax[1, 1].plot(tv - t0, vis["div"].values / np.nanstd(vis["div"].values), ".-", label="div (norm.)")
+        for nm, v in d_cand.items():
+            ax[1, 1].plot(tv - t0, v / (np.nanstd(v) + 1e-12), lw=1, label=nm)
+        ax[1, 1].legend(fontsize=7); ax[1, 1].set_xlabel("t (s)"); ax[1, 1].set_title("Zoom vs vitesses (normalises)")
+    for a_ in ax.ravel(): a_.grid(alpha=.3)
+    fig.tight_layout(); fig.savefig(os.path.join(out, "fig4_qualite_datation_zoom.png"), dpi=130)
+
     if show:
         plt.show()
     plt.close("all")
-    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    print(json.dumps(rep, indent=2, ensure_ascii=False, default=_js))
+    print("\n=== SYNTHESE (seuils indicatifs) ===")
+    for s_, n_, v_ in syn:
+        print(f"[{s_:9s}] {n_} : {v_}")
     return rep
 
 

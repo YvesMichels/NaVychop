@@ -5,6 +5,7 @@
 #include "navigation.h"
 #include "control.h"
 #include "gps.h"
+#include "vision_rx.h"        // VisionMeas (log_push_vision)
 
 // ============================================================================
 //  Logs multi-cadences, écriture flash découplée de la boucle principale
@@ -29,7 +30,7 @@
 #define LOG_TASK_CORE       0        // loop() d'Arduino tourne sur le coeur 1
 #define LOG_TASK_PRIO       1
 #define LOG_TASK_STACK      8192
-#define LOG_FORMAT_VERSION  2          // 1 -> 2 : ajout de REC_VISION
+#define LOG_FORMAT_VERSION  3          // 1 -> 2 : ajout de REC_VISION (12 octets) ; 2 -> 3 : REC_VISION passe à 30 octets (qualité, datation)
 
 // ---------------------------------------------------------------------------
 // Format du fichier : [LogFileHeader] puis une suite d'enregistrements.
@@ -41,7 +42,7 @@ enum : uint8_t {
     REC_ACC  = 0xA2,   // à chaque nouvel échantillon d'accélération
     REC_MAG  = 0xA3,   // à chaque nouvel échantillon de magnétomètre
     REC_GPS  = 0xA4,   // à chaque nouvelle phrase GGA valide
-    REC_VISION = 0xA5  // à chaque nouvelle trame de la carte vision
+    REC_VISION = 0xA5  // à chaque nouvelle trame de la carte vision (12 octets en version 2, 30 octets en version 3)
 };
 
 #pragma pack(push, 1)
@@ -87,14 +88,24 @@ struct RecGps {            // 15 octets
     uint8_t  nsat;
 };
 
-struct RecVision {          // 12 octets
+struct RecVision {          // 30 octets (version 3)
     uint8_t  type;          // REC_VISION
-    uint16_t t16;           // date de l'estimation fournie par la carte vision (ms)
-    int16_t  theta;
-    int16_t  tx;
-    int16_t  ty;
-    int16_t  div;
-    uint8_t  cost;
+    uint16_t t16;           // instant de capture estimé, base millis()-t_0 (t_ms & 0xFFFF) : mêmes unités que RecAcc/RecMag
+    uint16_t t_rx16;        // instant de réception de la trame, même base
+    uint16_t frame_id;      // compteur d'images de la caméra (trame v2) ou du récepteur (trame v1)
+    int16_t  theta;         // rad x 65536, replié à +-0.5 rad
+    int16_t  tx;            // px x 256 (QVGA)
+    int16_t  ty;            // px x 256
+    int16_t  div;           // zoom x 8192 (0 en trame v1)
+    uint8_t  flags;         // bit0 convergé, bit1 < 24 points, bit7 : trame v1 sans qualité
+    uint8_t  n_iter;
+    uint16_t uniq;          // ambiguïté de la recherche exhaustive, Q8 (256 = deux candidats de même coût)
+    uint16_t cost;          // coût de Huber normalisé, Q8 (petit = bon)
+    int16_t  gain;          // gain photométrique estimé, Q8
+    uint16_t h_tx;          // texture disponible sur tx (>> 10)
+    uint16_t h_ty;
+    uint16_t n_valid;       // points valides
+    uint8_t  fmt;           // 0x42 (v1) ou 0x43 (v2)
 };
 
 #pragma pack(pop)
@@ -104,7 +115,7 @@ static_assert(sizeof(RecFast) == 34,       "RecFast");
 static_assert(sizeof(RecAcc)  == 9,        "RecAcc");
 static_assert(sizeof(RecMag)  == 9,        "RecMag");
 static_assert(sizeof(RecGps)  == 15,       "RecGps");
-static_assert(sizeof(RecVision) == 12, "RecVision");
+static_assert(sizeof(RecVision) == 30, "RecVision");
 
 struct LogStats {
     uint32_t n_blocks;       // blocs écrits
@@ -129,7 +140,7 @@ void log_push_fast(uint32_t t_ms, const Quaternion &q, const AttitudeState &att,
 void log_push_acc(uint32_t t_ms, const float a[3]);
 void log_push_mag(uint32_t t_ms, const float m[3]);
 void log_push_gps(const GpsFix &f);
-void log_push_vision(uint16_t t16, int16_t theta, int16_t tx, int16_t ty, int16_t div, uint8_t cost);
+void log_push_vision(const VisionMeas &m);   // 30 octets ; m.t_est_ms et m.t_rx_ms doivent être dans la base millis()-t_0
 
 // --- Restitution ---
 bool log_dump_blocking();              // dump BLOQUANT, CRC par trame, de tout le fichier sur Serial ; au sol uniquement

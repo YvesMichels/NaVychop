@@ -138,4 +138,86 @@ void sendLogsCSV(logState &s);
 void checkUartAndTriggerDump(uint8_t sync_state, logState *buffer);
 void sendRotation(float R[3][3]);
 
+// ===== BEGIN REC_CTRL (communication.h) =====
+// ============================================================================
+//  Pilotage des enregistrements : LoRa (station sol) OU USB (banc / intégration)
+//
+//  Une seule fonction décide : rec_ctrl_step(). Elle reçoit la demande LoRa déjà décodée
+//  (CmdState.save_req) et lit l'USB elle-même. Un seul analyseur lit Serial : il remplace
+//  checkUartAndTriggerDump(), qui consommait déjà les octets du port.
+//
+//  Commandes USB (équivalentes ; binaire = robuste, texte = pratique au moniteur série) :
+//      binaire (4 octets, même synchro que le dump existant)       texte (terminé par \n)
+//      AA 55 CC 33  dump des logs (inchangé)                       dump
+//      AA 55 CC 36  démarrer l'enregistrement                      rec start   | start
+//      AA 55 CC 37  arrêter l'enregistrement                       rec stop    | stop
+//      AA 55 CC 38  demander l'état                                status
+//  Réponse (une ligne texte, à chaque commande) :
+//      $REC,<ack>,<etat>,<src>,<n_start>,<n_stop>,<n_refus>,<blocs>,<perdus>,<err_flash>,<vis_ok>,<vis_bad>,<vis_manques>
+//        ack  : OK | IGNORE (déjà dans cet état) | REFUSE (garde) | DUMP_OK | DUMP_KO | DUMP_REFUSE | STATUS
+//        etat : REC (en cours) | IDLE ; src : LORA | USB | NONE (dernière source ayant agi)
+// ============================================================================
+
+// ============================================================================
+#include "vision_rx.h"       // VisionRxStats (compteurs vision recopiés dans l'acquittement)
+
+#ifndef REC_USB_ENABLED
+#define REC_USB_ENABLED 1            // 0 : ignore l'USB (vol) ; le dump AA 55 CC 33 reste alors traité
+#endif
+#ifndef REC_USB_ASCII
+#define REC_USB_ASCII 1              // commandes texte acceptées
+#endif
+#ifndef REC_RESTART_GUARD_MS
+#define REC_RESTART_GUARD_MS 500     // refuse un start juste après un stop : la tâche flash doit avoir fermé le fichier
+#endif
+#ifndef REC_DUMP_REFUSE_IF_LINK_OK
+#define REC_DUMP_REFUSE_IF_LINK_OK 1 // le dump suspend la boucle d'asservissement : refusé si la liaison LoRa pilote est active
+#endif
+#ifndef REC_USB_STOP_ALWAYS
+#define REC_USB_STOP_ALWAYS 1        // un stop USB est toujours accepté ; start USB refusé si REC_USB_ENABLED = 0
+#endif
+
+#define USB_SYNC4_DUMP   0x33
+#define USB_SYNC4_START  0x36
+#define USB_SYNC4_STOP   0x37
+#define USB_SYNC4_STATUS 0x38
+
+enum UsbCmd : uint8_t { USB_CMD_NONE = 0, USB_CMD_REC_START, USB_CMD_REC_STOP, USB_CMD_DUMP, USB_CMD_STATUS };
+enum RecSrc : uint8_t { REC_SRC_NONE = 0, REC_SRC_LORA = 1, REC_SRC_USB = 2 };
+
+struct UsbParser {
+    uint8_t state;        // 0 repos, 1..3 octets de synchro vus
+    uint8_t n;            // longueur de la ligne texte en cours
+    char    line[20];
+};
+
+struct RecCtrl {
+    UsbParser usb;
+    uint8_t   last_src;      // RecSrc
+    uint32_t  n_start, n_stop, n_refused;
+    uint32_t  last_stop_ms;
+    bool      stopped_once;
+};
+
+void rec_ctrl_init(RecCtrl *r);
+
+// Analyseur pur (sans Arduino) : un octet -> commande éventuelle
+UsbCmd usb_parser_feed(UsbParser *p, uint8_t b);
+
+// Demande de démarrage / arrêt (appelle log_start / log_stop). Retourne true si une action a été engagée.
+bool rec_ctrl_request(RecCtrl *r, uint8_t req /*1 start, 2 stop*/, RecSrc src, uint32_t now_ms, const char **ack);
+
+// À appeler UNE fois par boucle.
+//   lora_req : 0 = rien, 1/2 = demande LoRa (CmdState.save_req) déjà consommée (save_pending remis à false par l'appelant)
+//   link_ok  : (CmdState.link == LINK_OK)
+//   vstats   : statistiques de réception vision (peut être NULL)
+//   usb      : port USB (Serial) ; lu sans bloquer, sortie des acquittements
+// À appeler UNE fois par boucle.
+//   lora_req : 0 = rien, 1/2 = demande LoRa (CmdState.save_req) déjà consommée (save_pending remis à false par l'appelant)
+//   link_ok  : (CmdState.link == LINK_OK)
+//   vstats   : statistiques de réception vision (peut être NULL)
+//   usb      : port USB (Serial) ; lu sans bloquer, sortie des acquittements
+void rec_ctrl_step(RecCtrl *r, Stream &usb, uint8_t lora_req, bool link_ok, const VisionRxStats *vstats, uint32_t now_ms);
+// ===== END REC_CTRL (communication.h) =====
+
 #endif

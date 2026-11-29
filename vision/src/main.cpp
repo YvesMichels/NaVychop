@@ -11,6 +11,14 @@
 #define MAX_POINTS_R 204 // 104 pour un filtre 15, 204 pour un filtre 7
 #define N_IMAGES 30
 
+/* --- Options de la mise à jour estimateur (voir CHANGELOG) ---
+   USE_GN_DIAG : 1 = descente Gauss-Newton diagonale 32 bits + compensation gain/offset (recommandé)
+                 0 = ancienne descente par le signe (alpha/sens corrigés dans transformation.cpp)
+   FRAME_V2    : 1 = trame 0x43 (98 octets) avec n° d'image, date de capture, div, qualité
+                 0 = trame 0x42 d'origine (76 octets), compatible avec les outils actuels            */
+#define USE_GN_DIAG 1
+#define FRAME_V2    1
+
 // Buffers temporaires pour PSRAM
 static uint8_t (*psram_im_conv)[IDIM*JDIM] = nullptr;
 static uint8_t (*psram_im_conv_red)[IDIM_R*JDIM_R] = nullptr;
@@ -26,6 +34,9 @@ static int32_t logs[64]; // vecteur d'intrumentation du code pour les vérificat
 
 // transformation
 transform_param_q16_t p_red;
+motion_quality_t q_mot;        // indicateurs de qualité (estimation sur l'image complète)
+uint16_t uniq_q8 = 0;          // ambiguïté de la recherche exhaustive
+uint32_t t_capture_ms = 0;     // date de fin de capture (millis) de l'image courante
 
 sensor_t *s;
 
@@ -40,6 +51,43 @@ uint32_t ind_im = 0;
 #define SYNC_3 0xCC
 #define SYNC_4 0x33
 #define TRANSFORM_FORMAT 0x42
+
+#define TRANSFORM_FORMAT_V2 0x43
+#define FRAME_V2_SIZE 98
+
+static inline uint16_t sat_u16(uint32_t v) { return v > 65535u ? 65535u : (uint16_t)v; }
+
+// Trame v2 : sync(4) fmt(1) theta(2) tx(2) ty(2) | id(2) t_capture(4) div(2) flags(1) n_iter(1)
+//            uniq_q8(2) cost_norm_q8(2) gain_q8(2) h_tx>>10(2) h_ty>>10(2) n_valid(2) | logs 16x32 bits | xor
+void send_transform_v2(const transform_param_q16_t *p, const motion_quality_t *q, uint16_t uniq,
+                       uint16_t frame_id, uint32_t t_capture, int32_t *logs) {
+    uint8_t buffer[FRAME_V2_SIZE];
+    uint8_t checksum = 0;
+    uint8_t *ptr = buffer;
+    auto put8  = [&](uint8_t b) { *ptr++ = b; checksum ^= b; };
+    auto put16 = [&](uint16_t v) { put8(v & 0xFF); put8(v >> 8); };
+    auto put32 = [&](uint32_t v) { put16(v & 0xFFFF); put16(v >> 16); };
+
+    put8(SYNC_1); put8(SYNC_2); put8(SYNC_3); put8(SYNC_4);
+    put8(TRANSFORM_FORMAT_V2);
+    put16((uint16_t)(p->theta & 0xFFFF));            // rad x 65536, repliement à +-0.5 rad
+    put16((uint16_t)((p->tx >> 8) & 0xFFFF));        // px x 256
+    put16((uint16_t)((p->ty >> 8) & 0xFFFF));
+    put16(frame_id);
+    put32(t_capture);
+    put16((uint16_t)((p->div >> 3) & 0xFFFF));       // div x 8192
+    put8(q->flags);
+    put8(q->n_iter);
+    put16(uniq);
+    put16(sat_u16(q->cost_norm_q8));
+    put16((uint16_t)q->gain_q8);
+    put16(sat_u16((uint32_t)q->h_tx >> 10));
+    put16(sat_u16((uint32_t)q->h_ty >> 10));
+    put16(q->n_valid);
+    for (int i = 0; i < 16; i++) put32((uint32_t)logs[i]);
+    *ptr++ = checksum;
+    Serial.write(buffer, FRAME_V2_SIZE);
+}
 
 void send_transform_and_cost(const transform_param_q16_t *p, uint32_t cost_q16, int32_t *logs) {
     uint8_t buffer[4 + 1 + 2 + 2 + 2 + 16*4 + 1]; // taille totale : sync + format + params + logs + checksum
@@ -191,6 +239,7 @@ void loop() {
     if (fb) {
         
         tps = millis() - tps_0;
+        t_capture_ms = (uint32_t)millis();
         s = esp_camera_sensor_get();
         uint16_t aec_value = s->status.aec_value;
         uint8_t agc_gain  = s->status.agc_gain;
@@ -222,12 +271,20 @@ void loop() {
         logs[ind_tps] = (int32_t) millis();
         ind_tps = ind_tps + 1;
 
+#if USE_GN_DIAG
+        init_cost = exhaustive_init_ex(points_ref_red, MAX_POINTS_R, im_conv_red, JDIM_R, IDIM_R, &p_red, 655360, &uniq_q8);
+#else
         init_cost = exhaustive_init(points_ref_red, MAX_POINTS_R, im_conv_red, &p_red, 655360);
+#endif
         
         logs[ind_tps] = (int32_t) millis();
         ind_tps = ind_tps + 1;
 
+#if USE_GN_DIAG
+        optim_gn_diag_q16(im_conv_red, IDIM_R, JDIM_R, points_ref_red, MAX_POINTS_R, &p_red, 30, 4, 655360, NULL);
+#else
         optim_huber_grad_q16(im_conv_red, IDIM_R, JDIM_R, points_ref_red, MAX_POINTS_R, &p_red, 25, 10000, 10000, 1000, 500, 655360, logs);
+#endif
         
         logs[ind_tps] = (int32_t) millis();
         ind_tps = ind_tps + 1;
@@ -259,7 +316,12 @@ void loop() {
         p_red.vp_y  = (IDIM / 2 - 8) << 16;
 
         // estimation sur l'image complète
+#if USE_GN_DIAG
+        optim_gn_diag_q16(im_conv, IDIM, JDIM, points_ref, MAX_POINTS, &p_red, 30, 7, 655360, &q_mot);
+#else
         optim_huber_grad_q16(im_conv, IDIM, JDIM, points_ref, MAX_POINTS, &p_red, 25, 30000, 30000, 500, 200, 655360, logs);
+        memset(&q_mot, 0, sizeof(q_mot));
+#endif
         
         logs[ind_tps] = (int32_t) millis();
         ind_tps = ind_tps + 1;
@@ -269,7 +331,11 @@ void loop() {
         
         logs[ind_tps] = (int32_t) millis();
 
+#if FRAME_V2
+        send_transform_v2(&p_red, &q_mot, uniq_q8, (uint16_t)ind_im, t_capture_ms, logs);
+#else
         send_transform_and_cost(&p_red, init_cost, logs);
+#endif
         ind_im = ind_im + 1;
     }
 

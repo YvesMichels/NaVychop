@@ -545,3 +545,165 @@ void sendRotation(float R[3][3]){
         (void)R;
     #endif
 }
+
+// ===== BEGIN REC_CTRL (communication.cpp) =====
+// Remplace checkUartAndTriggerDump() (à supprimer, ainsi que son prototype dans communication.h).
+void rec_ctrl_init(RecCtrl *r)
+{
+    memset(r, 0, sizeof(*r));
+}
+
+// ---------------------------------------------------------------------------
+//  Analyseur USB
+// ---------------------------------------------------------------------------
+#if REC_USB_ASCII
+static UsbCmd parse_line(const char *s)
+{
+    // minuscules, espaces multiples tolérés
+    char t[20]; size_t n = 0;
+    bool sp = false;
+    for (; *s && n < sizeof(t) - 1; s++) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c == ' ' || c == '\t') { sp = true; continue; }
+        if (sp && n > 0) t[n++] = ' ';
+        sp = false;
+        if (n < sizeof(t) - 1) t[n++] = c;
+    }
+    t[n] = 0;
+    if (!strcmp(t, "rec start") || !strcmp(t, "start")) return USB_CMD_REC_START;
+    if (!strcmp(t, "rec stop")  || !strcmp(t, "stop"))  return USB_CMD_REC_STOP;
+    if (!strcmp(t, "dump"))                              return USB_CMD_DUMP;
+    if (!strcmp(t, "status"))                            return USB_CMD_STATUS;
+    return USB_CMD_NONE;
+}
+#endif
+
+UsbCmd usb_parser_feed(UsbParser *p, uint8_t b)
+{
+    // --- binaire : AA 55 CC xx ---
+    switch (p->state) {
+    case 0:
+        if (b == 0xAA) { p->state = 1; p->n = 0; return USB_CMD_NONE; }
+        break;
+    case 1:
+        if (b == 0x55) { p->state = 2; return USB_CMD_NONE; }
+        p->state = (b == 0xAA) ? 1 : 0;
+        return USB_CMD_NONE;
+    case 2:
+        if (b == 0xCC) { p->state = 3; return USB_CMD_NONE; }
+        p->state = (b == 0xAA) ? 1 : 0;
+        return USB_CMD_NONE;
+    case 3:
+        p->state = 0;
+        switch (b) {
+        case USB_SYNC4_DUMP:   return USB_CMD_DUMP;
+        case USB_SYNC4_START:  return USB_CMD_REC_START;
+        case USB_SYNC4_STOP:   return USB_CMD_REC_STOP;
+        case USB_SYNC4_STATUS: return USB_CMD_STATUS;
+        default: return USB_CMD_NONE;
+        }
+    }
+
+    // --- texte : ligne terminée par \n ou \r (n = 0xFF : ligne trop longue, ignorée jusqu'à la fin de ligne) ---
+#if REC_USB_ASCII
+    if (b == '\n' || b == '\r') {
+        UsbCmd c = USB_CMD_NONE;
+        if (p->n > 0 && p->n != 0xFF) { p->line[p->n] = 0; c = parse_line(p->line); }
+        p->n = 0;
+        return c;
+    }
+    if (b >= 32 && b < 127 && p->n != 0xFF) {
+        if (p->n < sizeof(p->line) - 1) p->line[p->n++] = (char)b;
+        else p->n = 0xFF;
+    }
+#endif
+    return USB_CMD_NONE;
+}
+
+// ---------------------------------------------------------------------------
+//  Décision
+// ---------------------------------------------------------------------------
+bool rec_ctrl_request(RecCtrl *r, uint8_t req, RecSrc src, uint32_t now_ms, const char **ack)
+{
+    const char *a = "IGNORE";
+    bool acted = false;
+
+    if (req == 1) {
+        if (log_active()) {
+            a = "IGNORE";
+        } else if (r->stopped_once && (uint32_t)(now_ms - r->last_stop_ms) < REC_RESTART_GUARD_MS) {
+            a = "REFUSE"; r->n_refused++;
+        } else if (src == REC_SRC_USB && !REC_USB_ENABLED) {
+            a = "REFUSE"; r->n_refused++;
+        } else if (log_start()) {
+            a = "OK"; acted = true; r->n_start++; r->last_src = src;
+        } else {
+            a = "IGNORE";
+        }
+    } else if (req == 2) {
+        if (!log_active() && !(r->n_start > r->n_stop)) {
+            a = "IGNORE";
+        } else if (src == REC_SRC_USB && !REC_USB_ENABLED && !REC_USB_STOP_ALWAYS) {
+            a = "REFUSE"; r->n_refused++;
+        } else {
+            log_stop();
+            a = "OK"; acted = true; r->n_stop++; r->last_src = src;
+            r->last_stop_ms = now_ms; r->stopped_once = true;
+        }
+    }
+    if (ack) *ack = a;
+    return acted;
+}
+
+static const char *src_name(uint8_t s) { return s == REC_SRC_LORA ? "LORA" : (s == REC_SRC_USB ? "USB" : "NONE"); }
+
+static void send_ack(RecCtrl *r, Stream &usb, const char *ack, const VisionRxStats *v)
+{
+    const LogStats &ls = log_stats();
+    char buf[160];
+    const int n = snprintf(buf, sizeof(buf), "$REC,%s,%s,%s,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+                           ack, log_active() ? "REC" : "IDLE", src_name(r->last_src),
+                           (unsigned long)r->n_start, (unsigned long)r->n_stop, (unsigned long)r->n_refused,
+                           (unsigned long)ls.n_blocks, (unsigned long)ls.n_drop, (unsigned long)ls.n_werr,
+                           (unsigned long)(v ? v->n_ok : 0), (unsigned long)(v ? v->n_bad : 0),
+                           (unsigned long)(v ? v->n_missed : 0));
+    if (n > 0) usb.write((const uint8_t *)buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+}
+
+void rec_ctrl_step(RecCtrl *r, Stream &usb, uint8_t lora_req, bool link_ok, const VisionRxStats *vstats, uint32_t now_ms)
+{
+    const char *ack = nullptr;
+
+    // 1) demande LoRa : même décision, même garde
+    if (lora_req == 1 || lora_req == 2) {
+        rec_ctrl_request(r, lora_req, REC_SRC_LORA, now_ms, &ack);
+        if (ack) { send_ack(r, usb, ack, vstats); ack = nullptr; }   // visible si un PC est branché
+    }
+
+    // 2) USB : tous les octets disponibles (borné)
+    int budget = 64;
+    while (budget-- > 0 && usb.available() > 0) {
+        const int c = usb.read();
+        if (c < 0) break;
+        const UsbCmd cmd = usb_parser_feed(&r->usb, (uint8_t)c);
+        if (cmd == USB_CMD_NONE) continue;
+
+        switch (cmd) {
+        case USB_CMD_REC_START: rec_ctrl_request(r, 1, REC_SRC_USB, now_ms, &ack); break;
+        case USB_CMD_REC_STOP:  rec_ctrl_request(r, 2, REC_SRC_USB, now_ms, &ack); break;
+        case USB_CMD_STATUS:    ack = "STATUS"; break;
+        case USB_CMD_DUMP:
+            if (log_active() || (REC_DUMP_REFUSE_IF_LINK_OK && link_ok)) {
+                ack = "DUMP_REFUSE"; r->n_refused++;
+            } else {
+                send_ack(r, usb, "DUMP_START", vstats);
+                ack = log_dump_blocking() ? "DUMP_OK" : "DUMP_KO";    // bloquant : au sol seulement
+            }
+            break;
+        default: break;
+        }
+        if (ack) { send_ack(r, usb, ack, vstats); ack = nullptr; }
+    }
+}
+// ===== END REC_CTRL (communication.cpp) =====

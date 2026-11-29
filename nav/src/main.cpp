@@ -14,6 +14,7 @@
 #include "datalink.h"
 #include "gps.h"
 #include "logging.h"
+#include "vision_rx.h"       // réception des trames du module de vision (v1 0x42 / v2 0x43)
 
 
 // paramètres systeme
@@ -86,7 +87,10 @@ logState logBuffer[LOG_SIZE];
 uint16_t logIndex = 0;
 uint16_t flash_logIndex = 0;
 uint8_t save_en = LOG_IDLE;
-uint8_t sync_state = 0;
+
+// vision et pilotage des enregistrements (voir vision_rx.h et le bloc REC_CTRL de communication.h)
+VisionRx vision_rx;     // état du récepteur de trames vision
+RecCtrl  rec_ctrl;      // automate de pilotage des enregistrements (LoRa ou USB)
 
 
 void setup()
@@ -94,7 +98,10 @@ void setup()
     // UART instrumentation
     Serial.begin(115200);
     // UART vision
-    Serial1.begin(115200, SERIAL_8N1, SERIAL_VISION, -1);
+    Serial1.setRxBufferSize(512);                                   // 2 trames v2 en réserve si une boucle est longue ; avant begin()
+    Serial1.begin(VISION_UART_BAUD, SERIAL_8N1, SERIAL_VISION, -1);
+    vision_rx_init(&vision_rx);
+    rec_ctrl_init(&rec_ctrl);
     // UART commandes moteurs
     //Serial2.begin(9600, SERIAL_8N1, -1, SERIAL_MOTORS);
     Serial2.setRxBufferSize(GPS_RX_BUFFER_SIZE);                       // 1024 octets au lieu de 256
@@ -274,11 +281,13 @@ void loop()
     roll_6  = cmd_state.roll_6;
 
     // --- Vision ---
-    vision_frame_t vf;
-    if (readVisionFrame(Serial1, vf, millis() - t_0)) {
+    // Base de temps = celle des logs (millis() - t_0). vis.t_est_ms = instant de capture estimé dans cette base.
+    VisionMeas vis;
+    while (vision_rx_poll(vision_rx, Serial1, millis() - t_0, vis)) {
         if (log_active())
-            log_push_vision(vf.t16, vf.theta, vf.tx, vf.ty, vf.div, vf.cost);
-        // Hybridation vision
+            log_push_vision(vis);
+        // Hybridation vision : vision_theta_rad(vis), vision_tx_px(vis), vision_ty_px(vis), vision_div(vis),
+        // qualité : vis.cost_q8, vis.uniq_q8, vis.n_valid, vis.flags (bit7 = trame v1 sans qualité)
     }
 
     // --- Extraction des commandes au sol ---
@@ -297,13 +306,13 @@ void loop()
 
     motors_control(servo1, servo2, servo3, servo4, esc);
 
-    if (cmd_state.save_pending) {
-        if (cmd_state.save_req == 1) log_start();
-        else if (cmd_state.save_req == 2) log_stop();
-            cmd_state.save_pending = false;
+    // Pilotage des enregistrements : demande LoRa (save_req) ET commandes USB passent par le même automate
+    // (démarrage / arrêt / état / dump). Remplace le traitement de save_pending et checkUartAndTriggerDump().
+    {
+        uint8_t lora_req = 0;
+        if (cmd_state.save_pending) { lora_req = cmd_state.save_req; cmd_state.save_pending = false; }
+        rec_ctrl_step(&rec_ctrl, Serial, lora_req, cmd_state.link == LINK_OK, vision_rx_stats(&vision_rx), millis());
     }
-
-    checkUartAndTriggerDump(sync_state, logBuffer);
 
     // gestion GNSS
     if (gps_poll(gps, Serial2, t_cur - t_0, GPS_READ_BUDGET_US)) {

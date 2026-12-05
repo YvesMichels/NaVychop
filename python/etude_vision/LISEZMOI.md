@@ -110,9 +110,8 @@ directement sur une image ancienne). Faire revenir souvent la caméra à son ori
 Une fermeture hérite elle-même des biais de l'estimateur et de `--focale` : elle mesure la dérive accumulée,
 pas l'exactitude absolue.
 
-Le calcul de `cost_norm_q8` du C++ contient un facteur `n_valid` en trop ; `cost_ratio()` le retire.
-Si vous corrigez le C++, supprimer cette division dans `cost_ratio()` et mettre à jour la même formule dans
-`vision_core.py`.
+`cost_norm_q8` est calculé comme dans le C++ corrigé : coût / variance, format Q16 (`COST_NORM_BITS`).
+Avec un ancien `transformation.cpp`, `verif_cpp.py` signalera un écart sur ce seul champ.
 
 ## Descente 4x4 (`--gn4`)
 

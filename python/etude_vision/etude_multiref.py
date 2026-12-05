@@ -115,8 +115,8 @@ def estimate(ref, cur, init=None):
 
 
 def cost_ratio(q):
-    """Coût moyen / variance. cost_norm_q8 du C++ contient un facteur n_valid en trop : on le retire."""
-    return q["cost_norm_q8"] / 256.0 / max(q["n_valid"], 1)
+    """Coût moyen / variance (format Q COST_NORM_BITS)."""
+    return q["cost_norm_q8"] / float(1 << vc.COST_NORM_BITS)
 
 
 def usable(q, cost_max):

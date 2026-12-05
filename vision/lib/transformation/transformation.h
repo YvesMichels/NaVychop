@@ -20,10 +20,13 @@ typedef struct {
     int32_t ty;
 } transform_grad_q16_t;
 
+#define COST_NORM_BITS 16   /* format de cost_norm_q8 (>= 8) */
+
 /* Indicateurs de qualité de l'estimation (remplis par optim_gn_diag_q16) */
 typedef struct {
-    uint32_t cost_norm_q8;  /* coût de Huber moyen / variance des pixels de référence, Q8 (256 = 1,0).
-                               Petit = bon. Typiquement < 20 pour une estimation correcte. */
+    uint32_t cost_norm_q8;  /* coût de Huber moyen / variance des pixels de référence.
+                               ATTENTION : format Q(COST_NORM_BITS), 65536 = 1,0 (nom conservé).
+                               Petit = bon. Seuil de rejet à calibrer. */
     uint16_t n_valid;       /* nombre de points utilisés dans la dernière itération */
     uint8_t  n_iter;        /* itérations effectuées */
     uint8_t  flags;         /* bit0 : convergé (pas < 1/32 px) ; bit1 : moins de 24 points valides */

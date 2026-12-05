@@ -200,6 +200,7 @@ void transform_points(
 #endif
 #define GN_MAX_POINTS 272
 #define H_MIN         256   /* plancher de H : évite /0 et gèle un paramètre sans texture */
+#define GN_FULL       1     /* 1 : système 4x4 complet (couplages), 0 : diagonal d'origine */
 
 typedef struct { int32_t n, sp, spp, sc4, spc4; } photo_sums_t;
 
@@ -542,6 +543,9 @@ void optim_huber_grad_q16(
 typedef struct {
     int32_t g[4];
     int32_t h[4];
+#if GN_FULL
+    int32_t hx[6];       /* termes croisés : 01 02 03 12 13 23 */
+#endif
     uint32_t cost;       /* Σ rho >> 6 (niveaux² x 1024) */
     int32_t n;
     photo_sums_t ps;
@@ -558,6 +562,9 @@ static void gn_accumulate(uint32_t *points_ref, int nb_points, uint8_t *img_cur,
     const int clz_d = __builtin_clz((uint32_t)d8);
 
     for (int i = 0; i < 4; i++) { a->g[i] = 0; a->h[i] = 0; }
+#if GN_FULL
+    for (int i = 0; i < 6; i++) a->hx[i] = 0;
+#endif
     a->cost = 0; a->n = 0;
     a->ps.n = a->ps.sp = a->ps.spp = a->ps.sc4 = a->ps.spc4 = 0;
 
@@ -603,9 +610,47 @@ static void gn_accumulate(uint32_t *points_ref, int nb_points, uint8_t *img_cur,
         a->g[1] += psi * J1;  a->h[1] += (J1 * J1) >> sh;
         a->g[2] += psi * J2;  a->h[2] += (J2 * J2) >> sh;
         a->g[3] += psi * J3;  a->h[3] += (J3 * J3) >> sh;
+#if GN_FULL
+        /* |somme| <= sqrt(h_ii * h_jj) : pas de débordement supplémentaire */
+        a->hx[0] += (J0 * J1) >> sh;  a->hx[1] += (J0 * J2) >> sh;  a->hx[2] += (J0 * J3) >> sh;
+        a->hx[3] += (J1 * J2) >> sh;  a->hx[4] += (J1 * J3) >> sh;  a->hx[5] += (J2 * J3) >> sh;
+#endif
         a->n++;
     }
 }
+
+#if GN_FULL
+/* Résout (H + amortissement) d = 256.g par LDLt en float, une fois par itération.
+   Retourne 0 si la matrice n'est pas définie positive (repli sur le diagonal).
+   fp-contract=off : pas de fusion multiplication-addition, pour la comparaison PC / carte. */
+__attribute__((optimize("fp-contract=off")))
+static int gn_solve4(const gn_acc_t *a, float d[4])
+{
+    static const int IDX[4][4] = { {-1, 0, 1, 2}, {0, -1, 3, 4}, {1, 3, -1, 5}, {2, 4, 5, -1} };
+    float L[4][4], D[4];
+
+    for (int j = 0; j < 4; j++) {
+        const int32_t hd = a->h[j] + H_MIN;
+        float v = (float)hd + (float)(hd >> 6);              /* diagonale + 1/64 */
+        for (int k = 0; k < j; k++) v -= L[j][k] * L[j][k] * D[k];
+        if (!(v > 1.0f)) return 0;
+        D[j] = v;
+        for (int i = j + 1; i < 4; i++) {
+            float w = (float)a->hx[IDX[i][j]];
+            for (int k = 0; k < j; k++) w -= L[i][k] * L[j][k] * D[k];
+            L[i][j] = w / v;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        d[i] = (float)a->g[i] * 256.0f;
+        for (int k = 0; k < i; k++) d[i] -= L[i][k] * d[k];
+    }
+    for (int i = 0; i < 4; i++) d[i] /= D[i];
+    for (int i = 3; i >= 0; i--)
+        for (int k = i + 1; k < 4; k++) d[i] -= L[k][i] * d[k];
+    return 1;
+}
+#endif
 
 void optim_gn_diag_q16(uint8_t *img_cur, int idim, int jdim,
                        uint32_t *points_ref, int nb_points,
@@ -630,7 +675,18 @@ void optim_gn_diag_q16(uint8_t *img_cur, int idim, int jdim,
         if (a.n < 8) break;
 
         int32_t st[4];
-        for (int i = 0; i < 4; i++) {
+        int solved = 0;
+#if GN_FULL
+        float df[4];
+        solved = gn_solve4(&a, df);
+        if (solved) {
+            for (int i = 0; i < 4; i++) {                    /* pas complet, borné */
+                const float m = (float)MAX_STEP[i];
+                st[i] = (int32_t)(df[i] > m ? m : (df[i] < -m ? -m : df[i]));
+            }
+        }
+#endif
+        for (int i = 0; i < 4 && !solved; i++) {
             int32_t d = (int32_t)(((int64_t)a.g[i] << 8) / (a.h[i] + H_MIN));   /* px Q16 */
             if (d >  MAX_STEP[i]) d =  MAX_STEP[i];
             if (d < -MAX_STEP[i]) d = -MAX_STEP[i];
@@ -660,8 +716,9 @@ void optim_gn_diag_q16(uint8_t *img_cur, int idim, int jdim,
             const int64_t n = a.n;
             const int64_t var_n2 = n * a.ps.spp - (int64_t)a.ps.sp * a.ps.sp;   /* n² var */
             int64_t v = var_n2 > n * n ? var_n2 : n * n;
-            /* coût moyen (niveaux² x1024) / (4 x var) -> Q8 ; var = v / n² */
-            int64_t cn = ((int64_t)a.cost * n) / 4 * n / v;    /* a.cost/n · n²/v /4 */
+            /* coût moyen / variance : (a.cost / n / 1024) / (v / n²) = a.cost·n / (1024·v),
+               soit a.cost·n / (4·v) en Q8, décalé ensuite jusqu'à COST_NORM_BITS */
+            int64_t cn = (((int64_t)a.cost * n) << (COST_NORM_BITS - 8)) / 4 / v;
             q->cost_norm_q8 = (uint32_t)(cn > 0x7FFFFFFF ? 0x7FFFFFFF : cn);
         } else {
             q->cost_norm_q8 = 0x7FFFFFFF;

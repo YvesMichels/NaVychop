@@ -127,7 +127,7 @@ def row_of(r):
         "iter_reduit": len(res["traj_red"]) - 1, "iter_plein": len(res["traj_full"]) - 1,
         "converge": q["converged"] if q else np.nan,
         "points_valides": q["n_valid"] if q else res["traj_full"][-1]["n"],
-        "cout_norm": min(q["cost_norm_q8"], 65535) / 256.0 if q else np.nan,
+        "cout_norm": min(q["cost_norm_q8"], 65535) / float(1 << vc.COST_NORM_BITS) if q else np.nan,
         "h_tx": q["h_tx"] if q else np.nan, "h_ty": q["h_ty"] if q else np.nan,
         "gain_algo": q["gain_q8"] / 256.0 if q else np.nan,
         "offset_algo": q["offset_q4"] / 16.0 if q else np.nan,
@@ -373,7 +373,7 @@ class Dashboard:
         else:
             L.append(f"référence non fiable ({ref['n_inliers']} appuis / {ref['n_coins']} coins)")
         if q:
-            L.append(f"points {q['n_valid']}  iter {len(res['traj_red']) - 1}+{q['n_iter']}  convergé {q['converged']}  coût norm. {min(q['cost_norm_q8'], 65535) / 256:.2f}")
+            L.append(f"points {q['n_valid']}  iter {len(res['traj_red']) - 1}+{q['n_iter']}  convergé {q['converged']}  coût norm. {min(q['cost_norm_q8'], 65535) / (1 << vc.COST_NORM_BITS):.5f}")
             L.append(f"h_tx {q['h_tx']}  h_ty {q['h_ty']}  gain {q['gain_q8'] / 256:.3f}  off {q['offset_q4'] / 16:+.1f}")
         L.append(f"résidus > 10 niv. {d['outliers_pct']:.0f} %   débordements int32 {res['overflows']}")
         if ph["valide"]:

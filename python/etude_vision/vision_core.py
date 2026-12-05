@@ -44,6 +44,9 @@ OFFSET_RED = 3    # noyau 7x7 (en pixels réduits)
 # Descente : False = diagonale (code d'origine), True = système 4x4 complet (GN_FULL = 1)
 GN_FULL = False
 
+# Format de cost_norm (COST_NORM_BITS de transformation.h)
+COST_NORM_BITS = 16
+
 # Débordements int32 détectés (diagnostic ; remis à zéro par l'appelant)
 overflow_count = 0
 
@@ -463,7 +466,7 @@ def optim_gn_diag_q16(img_cur, points_ref, p, nb_iter_max, lever_sh,
             sp = int(pr.sum())
             var_n2 = n * int((pr * pr).sum()) - sp * sp
             v = var_n2 if var_n2 > n * n else n * n
-            cn = cdiv(cdiv(last["cost"] * n, 4) * n, v)
+            cn = cdiv(cdiv((last["cost"] * n) << (COST_NORM_BITS - 8), 4), v)
             q["cost_norm_q8"] = min(cn, 0x7FFFFFFF)
         else:
             q["cost_norm_q8"] = 0x7FFFFFFF

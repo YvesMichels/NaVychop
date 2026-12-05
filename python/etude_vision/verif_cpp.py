@@ -13,6 +13,7 @@ Le mode USE_GN_DIAG = 0 est testé sur une copie temporaire de main.cpp.
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -179,6 +180,9 @@ def main():
     images = [load_gray(f) for _, f in files]
     names = [os.path.basename(f) for _, f in files]
     with tempfile.TemporaryDirectory() as work:
+        with open(os.path.join(a.sources, "transformation.cpp"), encoding="utf-8") as fh:
+            vc.GN_FULL = bool(re.search(r"#define\s+GN_FULL\s+1", fh.read()))
+        print("GN_FULL =", int(vc.GN_FULL))
         bad = compare(a.sources, images, names, True, work)
         bad += compare(a.sources, images, names, False, work)
     sys.exit(1 if bad else 0)

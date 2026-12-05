@@ -1,0 +1,56 @@
+Paires analysées : 270
+Paires avec indices manquants : 8
+Référence exploitable : 217 / 270
+Réussite (écart RMS ≤ 3.0 px) : 65.9 % des paires jugées
+
+Diagnostics :
+    143  OK
+     53  référence non fiable
+     26  échec : initialisation (grille)
+     17  échec : pas de minimum stable près de la référence
+     16  échec : descente pleine résolution
+     14  échec : descente réduite
+      1  échec : le coût préfère une mauvaise position
+
+Réussite selon la présence de chaque condition (paires jugées) :
+  condition            fréquence     avec     sans
+  bandes                     9 %      0 %     67 %
+  courbe tonale             11 %      0 %     67 %
+  déformation               52 %     54 %     88 %
+  flou                       5 %     17 %     67 %
+  gain/offset               23 %      9 %     72 %
+  grille ambiguë            14 %      6 %     71 %
+  hors grille               17 %     26 %     77 %
+  netteté variable          28 %     37 %     74 %
+  saturation                 9 %     56 %     67 %
+  saut d'indice              3 %     33 %     67 %
+
+Médianes :
+  ecart_rms_px                 1.238   (10 % 0.203 ; 90 % 10.667)
+  gain_image                   0.999   (10 % 0.866 ; 90 % 1.049)
+  offset_image                 0.451   (10 % -3.242 ; 90 % 14.864)
+  bandes_pct                   0.823   (10 % 0.296 ; 90 % 2.847)
+  bandes_periode_lignes        9.990   (10 % 9.879 ; 90 % 113.778)
+  deformation_px               2.390   (10 % 0.611 ; 90 % 7.974)
+  nettete                    492.263   (10 % 140.192 ; 90 % 1587.796)
+  flou_x                       0.244   (10 % 0.193 ; 90 % 0.336)
+  flou_y                       0.325   (10 % 0.287 ; 90 % 0.429)
+  points_valides             124.000   (10 % 105.000 ; 90 % 133.000)
+  iter_plein                  25.000   (10 % 25.000 ; 90 % 25.000)
+
+Médianes des indicateurs internes de l'algo par groupe (pour choisir une porte de rejet) :
+  indicateur                             OK            échec  réf. non fiable
+  cout_norm                               -                -                -
+  unicite_grille                       6.24             1.73             1.28
+  points_valides                        127              116              112
+  iter_plein                             25               25               25
+  h_tx                                    -                -                -
+  h_ty                                    -                -                -
+  residus_satures_pct                     0             18.3             65.7
+  nettete                               650              353              196
+
+Bandes nettes sur 25 paires, période médiane 102.4 lignes.
+HYPOTHÈSE scintillement 100 Hz : durée d'une ligne ≈ 98 µs, lecture des 240 lignes ≈ 23.4 ms.
+
+Les seuils sont dans vision_diag.SEUILS. La référence OpenCV n'est pas une vérité terrain.
+Une association condition / échec n'établit pas à elle seule la cause.

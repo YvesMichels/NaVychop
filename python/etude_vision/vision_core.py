@@ -41,6 +41,9 @@ VP_FULL = ((JDIM // 2 - 8) << 16, (IDIM // 2 - 8) << 16)
 OFFSET_FULL = 4   # noyau 9x9
 OFFSET_RED = 3    # noyau 7x7 (en pixels réduits)
 
+# Descente : False = diagonale (code d'origine), True = système 4x4 complet (GN_FULL = 1)
+GN_FULL = False
+
 # Débordements int32 détectés (diagnostic ; remis à zéro par l'appelant)
 overflow_count = 0
 
@@ -352,6 +355,8 @@ def gn_accumulate(points_ref, img_cur, p, lever_sh, a_q8, b_q8, d8):
     return {
         "g": [wrap32(int((psi * j).sum())) for j in jac],
         "h": [wrap32(int(((j * j) >> sh).sum())) for j in jac],
+        "hx": [wrap32(int(((jac[i] * jac[k]) >> sh).sum()))
+               for i, k in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))],
         "cost": int((rho >> 6).sum()) & UINT32_MAX,
         "n": int(idx.size),
         "pr": pr,
@@ -368,6 +373,37 @@ def _snapshot(it, p, acc, a_q8, b_q8, step=None):
             "a_q8": a_q8, "b_q8": b_q8,
             "g": list(acc["g"]), "h": list(acc["h"]),
             "step": [0, 0, 0, 0] if step is None else list(step)}
+
+
+def gn_solve4(acc):
+    """Portage de gn_solve4 (float simple précision, même ordre d'opérations)."""
+    f = np.float32
+    idx = ((-1, 0, 1, 2), (0, -1, 3, 4), (1, 3, -1, 5), (2, 4, 5, -1))
+    L = [[f(0)] * 4 for _ in range(4)]
+    D = [f(0)] * 4
+    for j in range(4):
+        hd = wrap32(acc["h"][j] + H_MIN)
+        v = f(hd) + f(hd >> 6)
+        for k in range(j):
+            v = v - L[j][k] * L[j][k] * D[k]
+        if not v > f(1):
+            return None
+        D[j] = v
+        for i in range(j + 1, 4):
+            w = f(acc["hx"][idx[i][j]])
+            for k in range(j):
+                w = w - L[i][k] * L[j][k] * D[k]
+            L[i][j] = w / v
+    d = [f(0)] * 4
+    for i in range(4):
+        d[i] = f(acc["g"][i]) * f(256)
+        for k in range(i):
+            d[i] = d[i] - L[i][k] * d[k]
+    d = [d[i] / D[i] for i in range(4)]
+    for i in range(3, -1, -1):
+        for k in range(i + 1, 4):
+            d[i] = d[i] - L[k][i] * d[k]
+    return d
 
 
 def optim_gn_diag_q16(img_cur, points_ref, p, nb_iter_max, lever_sh,
@@ -395,7 +431,10 @@ def optim_gn_diag_q16(img_cur, points_ref, p, nb_iter_max, lever_sh,
             traj.append(_snapshot(it, p, acc, used_a, used_b))
             break
         st = []
-        for i in range(4):
+        df = gn_solve4(acc) if GN_FULL else None
+        if df is not None:
+            st = [int(min(max(df[i], np.float32(-max_step[i])), np.float32(max_step[i]))) for i in range(4)]
+        for i in range(4 if df is None else 0):
             d = wrap32(cdiv(acc["g"][i] << 8, wrap32(acc["h"][i] + H_MIN)))
             d = min(max(d, -max_step[i]), max_step[i])
             st.append((d * 3) >> 2)

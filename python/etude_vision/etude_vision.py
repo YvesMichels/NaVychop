@@ -627,8 +627,10 @@ def synthesis(rows, plt, out_dir):
 
 
 def batch(seq, out_dir, save_png, worst, point):
-    matplotlib.use("Agg")
+    # Ne pas changer de backend ici : sous Spyder, cela fait échouer %run en fin d'exécution.
     import matplotlib.pyplot as plt
+    was_interactive = plt.isinteractive()
+    plt.ioff()
     os.makedirs(out_dir, exist_ok=True)
     rows = []
     t0 = time.time()
@@ -653,6 +655,10 @@ def batch(seq, out_dir, save_png, worst, point):
         order = [i for i in np.argsort(-np.nan_to_num(err, nan=-1)) if np.isfinite(err[i])][:worst]
         for i in order:
             snapshot(seq.compute(int(i)))
+    if dash is not None:
+        plt.close(dash.fig)
+    if was_interactive:
+        plt.ion()
     print(f"\nRésultats dans : {os.path.abspath(out_dir)}")
 
 
@@ -669,9 +675,11 @@ def main():
     ap.add_argument("--png", action="store_true", help="batch : une vue PNG par paire")
     ap.add_argument("--pires", type=int, default=0, help="batch : vues PNG des N plus grands écarts")
     ap.add_argument("--csv-point", action="store_true", help="CSV avec virgule séparatrice et point décimal")
+    ap.add_argument("--gn4", action="store_true", help="descente avec système 4x4 complet (GN_FULL = 1)")
     a = ap.parse_args()
+    vc.GN_FULL = a.gn4
     seq = Sequence(a.dossier, use_gn=not a.signe, skip_gaps=a.ignorer_sauts)
-    out = a.sortie or os.path.join(a.dossier, "etude_signe" if a.signe else "etude")
+    out = a.sortie or os.path.join(a.dossier, "etude_signe" if a.signe else "etude_gn4" if a.gn4 else "etude")
     print(f"{len(seq.files)} images, {len(seq.pairs)} paires")
     if a.batch:
         batch(seq, out, a.png, a.pires, a.csv_point)

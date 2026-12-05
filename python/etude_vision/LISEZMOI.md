@@ -93,3 +93,30 @@ Les seuils de signalement sont des valeurs de départ non calibrées sur vos ima
 
 `resultats_paires.csv` : séparateur `;`, virgule décimale (LibreOffice en français). Option `--csv-point`
 pour une relecture en Python. Les colonnes `trame_*` sont les entiers bruts de la trame 0x43.
+
+## Multi-références (`etude_multiref.py`)
+
+```
+python etude_multiref.py DOSSIER_IMAGES                  # vos images : fermetures et courbes
+python etude_multiref.py --simu --amplitude 0.15 --images 800   # petites oscillations
+python etude_multiref.py --simu                          # grands mouvements 3 axes
+```
+
+Compare les jeux de références 1, 1+5, 1+5+10, 1+5+10+50. « évals/image » compte les évaluations de points
+(pas le temps carte : réduction, flous et gradient ne sont pas comptés).
+
+Sur images réelles il n'y a pas de vérité : l'erreur est jugée sur des **fermetures** (image tardive recalée
+directement sur une image ancienne). Faire revenir souvent la caméra à son orientation de départ.
+Une fermeture hérite elle-même des biais de l'estimateur et de `--focale` : elle mesure la dérive accumulée,
+pas l'exactitude absolue.
+
+Le calcul de `cost_norm_q8` du C++ contient un facteur `n_valid` en trop ; `cost_ratio()` le retire.
+Si vous corrigez le C++, supprimer cette division dans `cost_ratio()` et mettre à jour la même formule dans
+`vision_core.py`.
+
+## Descente 4x4 (`--gn4`)
+
+Corrige les oscillations quand les paramètres sont couplés (horizon incliné). `--gn4` (étude et multi-références)
+correspond à `#define GN_FULL 1` dans le `transformation.cpp` proposé. `verif_cpp.py` détecte ce réglage.
+La comparaison bit exacte est faite sur PC : en `float`, l'ESP32 reste à contrôler.
+La coupe du coût affichée est inchangée.

@@ -119,3 +119,12 @@ Corrige les oscillations quand les paramètres sont couplés (horizon incliné).
 correspond à `#define GN_FULL 1` dans le `transformation.cpp` proposé. `verif_cpp.py` détecte ce réglage.
 La comparaison bit exacte est faite sur PC : en `float`, l'ESP32 reste à contrôler.
 La coupe du coût affichée est inchangée.
+
+## Séquence longue (`etude_ext.py`)
+
+```
+python etude_ext.py DOSSIER --paire 34 278 [--gn4]
+```
+
+Compare l'orientation accumulée (références 1, 1+5, 1+5+10, 1+5+10+50, 1+10+50) à une fermeture directe
+entre deux images qui voient la même scène. Les sauts d'indices sont traités comme des images consécutives.

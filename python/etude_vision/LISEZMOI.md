@@ -128,3 +128,23 @@ python etude_ext.py DOSSIER --paire 34 278 [--gn4]
 
 Compare l'orientation accumulée (références 1, 1+5, 1+5+10, 1+5+10+50, 1+10+50) à une fermeture directe
 entre deux images qui voient la même scène. Les sauts d'indices sont traités comme des images consécutives.
+
+## Pseudo-estimation absolue par images clés (`etude_absolu.py`)
+
+```
+python etude_absolu.py DOSSIER --debut 34 --cache fermetures.pkl --png absolu.png   # image fixe
+python etude_absolu.py DOSSIER --debut 34 --cache fermetures.pkl --anim             # rejeu image par image
+python etude_absolu.py --simu --images 250 --amplitude 0.3                          # vérité simulée
+```
+
+L'orientation est exprimée dans le repère de la première image (`--debut`). Méthode : banque d'images clés
+(`--nmax`, ≈ 2 Ko chacune), estimation indépendante vs l'image précédente et vs quelques images clés choisies dans le
+champ de vue prédit (`--ncand`), **relocalisation** (retour sur l'origine ou une image clé sans s'appuyer sur la pose
+prédite, confirmée par deux détections cohérentes), fusion par consensus pondéré par l'inverse de la variance.
+Le lissage global (graphe de poses, hors ligne) est affiché en plus.
+
+Tableau de bord : angles dans le temps (chaînage 1 image, références fixes, images clés, lissage, ancrages
+OpenCV vers la première image), chaînage (référence utilisée par chaque image, rejets, relocalisations, nouvelles
+images clés), incertitude et profondeur de chaînage, erreurs sur fermetures. En rejeu : espace = pause, ← → = image
+par image, q = quitter. Les ancrages et fermetures sont des mesures OpenCV, pas une vérité absolue.
+`--cache` évite de recalculer les fermetures (plusieurs minutes). Le σ affiché est indicatif (corrélations ignorées).

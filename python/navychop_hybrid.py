@@ -122,10 +122,21 @@ def regularize_times(tv, fid=None):
     return t0 + Tf * k, Tf, k
 
 
-def rot_increments(S, tf, tv, tau, T):
-    """Increment de rotation (rotvec, repere IMU) entre image k-1 et k, decale de tau."""
+def window_starts(tv_raw, kimg, T):
+    """Instant de capture de l'image precedente (vraies dates, PAS les dates regularisees : le capteur impose
+    une grille de capture, les intervalles reels peuvent valoir 75/150/150 ms alors que la boucle est reguliere).
+    win_ok : False pour la premiere image et apres une image perdue (fenetre de repli = T, a ne pas utiliser)."""
+    t_prev = np.r_[tv_raw[0] - T, tv_raw[:-1]]
+    win_ok = np.r_[False, np.diff(kimg) == 1]
+    t_prev = np.where(win_ok, t_prev, tv_raw - T)
+    return t_prev, win_ok
+
+
+def rot_increments(S, tf, tv, t_prev, tau):
+    """Increment de rotation (rotvec, repere IMU) entre la capture k-1 et la capture k, decale de tau.
+    Fenetre = [t_prev, tv] (dates reelles)."""
     t1 = np.clip(tv - tau, tf[0], tf[-1])
-    t0 = np.clip(tv - T - tau, tf[0], tf[-1])
+    t0 = np.clip(t_prev - tau, tf[0], tf[-1])
     return (S(t0).inv() * S(t1)).as_rotvec()
 
 
@@ -184,13 +195,13 @@ def full_matrix(P, Y, valid):
     return np.array([robust_fit(P[valid[:, k]], Y[valid[:, k], k]) for k in range(3)])
 
 
-def lag_scan(S, tf, tv, Y, T, stuck, axes=None):
+def lag_scan(S, tf, tv, t_prev, win_ok, Y, stuck, axes=None):
     """Retard tau minimisant la mediane des residus (normalisee), images en mouvement et non bloquees."""
     taus = np.arange(LAG_RANGE[0], LAG_RANGE[1] + 1e-9, LAG_STEP)
     cost = []
     for tau in taus:
-        P = rot_increments(S, tf, tv, tau, T)
-        move = np.linalg.norm(P, axis=1) > np.radians(MOVE_DEG)
+        P = rot_increments(S, tf, tv, t_prev, tau)
+        move = (np.linalg.norm(P, axis=1) > np.radians(MOVE_DEG)) & win_ok
         valid = move[:, None] & ~stuck
         if valid.sum(axis=0).min() < 20:
             cost.append(np.inf); continue
@@ -216,6 +227,90 @@ def stuck_values(y, min_count=3, thr=0.5):
         if c >= min_count and abs(v) > thr:
             flag |= np.isclose(y, v, atol=1e-6)
     return flag
+
+
+# ----------------------------------------------------------------------------
+# Mouvement cumule (orientation absolue par rapport a la premiere image) : gyro / vision
+# ----------------------------------------------------------------------------
+def _compose(phi):
+    """Orientation cumulee (composition de rotations dans le repere du corps) a partir des increments phi (n,3), phi[0] ignore."""
+    R = Rot.identity()
+    out = [Rot.identity()]
+    for k in range(1, len(phi)):
+        R = R * Rot.from_rotvec(phi[k])
+        out.append(R)
+    return out
+
+
+def cumulative_motion(S, tf, tv, tau, T, Y, A, axis, inl_ch, stuck, win_ok, focale=None):
+    """Orientation cumulee depuis la premiere image : gyro (quaternion GRV) et vision (increments composes).
+    Variantes vision : 'toutes' (gain ajuste sur le gyro, toutes les images), 'remplacees' (images rejetees ou
+    perdues remplacees par le gyro : montre la derive des images retenues), 'nominale' (gain nominal : theta = 256/rad,
+    tx/ty = focale en px si --focale est donne : montre aussi l'erreur d'echelle).
+    Retourne (rapport, courbes) ou (None, None) si les axes des canaux ne sont pas distincts."""
+    if sorted(axis) != [0, 1, 2]:
+        return None, None
+    n = len(tv)
+    tref = np.clip(tv[0] - tau, tf[0], tf[-1])
+    Rg = [S(tref).inv() * S(np.clip(t_ - tau, tf[0], tf[-1])) for t_ in tv]
+    t_prev_log = np.r_[tv[0] - T, tv[:-1]]
+    Pl = rot_increments(S, tf, tv, t_prev_log, tau)                     # gyro entre deux images CONSIGNEES (comble les trous)
+    gain = np.array([A[k, axis[k]] for k in range(3)])
+    nom = {}
+    for k in range(3):
+        if CH[k] == "theta":
+            nom[k] = np.sign(gain[k]) * 256.0
+        elif focale:
+            nom[k] = np.sign(gain[k]) * float(focale)
+
+    def vision_phi(g_use, replace):
+        phi = np.zeros((n, 3))
+        for k in range(3):
+            j = axis[k]
+            v = Y[:, k] / g_use[k]
+            if replace:
+                bad = ~inl_ch[:, k] | stuck[:, k] | ~win_ok
+                v = np.where(bad, Pl[:, j], v)
+            phi[:, j] = v
+        if replace:                                                       # images perdues : tout le trou vient du gyro
+            phi[~win_ok] = Pl[~win_ok]
+        return phi
+
+    variants = {"toutes": vision_phi(gain, False), "remplacees": vision_phi(gain, True)}
+    if len(nom) == 3:
+        variants["nominale"] = vision_phi(np.array([nom[k] for k in range(3)]), False)
+    for v in variants.values():
+        v[0] = 0
+    t = tv - tv[0]
+    ang_g = np.degrees(np.array([r.as_rotvec() for r in Rg]))
+    curves = {"t": t, "gyro": ang_g, "vision": {}, "erreur": {}}
+    rep_v, rep_e, rms, mx, slope = {}, {}, {}, {}, {}
+    for name, phi in variants.items():
+        Rv = _compose(phi)
+        ang_v = np.degrees(np.array([r.as_rotvec() for r in Rv]))
+        err = np.degrees(np.array([(g.inv() * v).as_rotvec() for g, v in zip(Rg, Rv)]))   # erreur d'orientation (repere du corps)
+        curves["vision"][name] = ang_v
+        curves["erreur"][name] = err
+        lab = lambda a: {"xyz"[j]: round(float(a[j]), 3) for j in range(3)}
+        rep_v[name] = lab(ang_v[-1])
+        rep_e[name] = lab(err[-1])
+        rms[name] = lab(np.sqrt(np.mean(err ** 2, axis=0)))
+        mx[name] = lab(np.abs(err).max(axis=0))
+        slope[name] = lab([60.0 * np.polyfit(t, err[:, j], 1)[0] for j in range(3)])
+    rep = {
+        "duree_s": round(float(t[-1]), 1),
+        "axes_et_canaux": {"xyz"[axis[k]]: CH[k] for k in range(3)},
+        "images_remplacees_pct": round(float(100 * np.mean(~inl_ch.all(axis=1) | ~win_ok)), 1),
+        "angle_final_gyro_deg": {"xyz"[j]: round(float(ang_g[-1, j]), 3) for j in range(3)},
+        "angle_final_vision_deg": rep_v,
+        "erreur_finale_vision_moins_gyro_deg": rep_e,
+        "erreur_rms_deg": rms,
+        "erreur_max_deg": mx,
+        "derive_deg_par_min": slope,
+        "remarque": "erreur = rotation (repere du corps) entre l'orientation gyro et l'orientation integree par la vision ; "
+                    "'nominale' absente sans --focale ; tx/ty contiennent aussi la translation (non vue par le gyro)",
+    }
+    return rep, curves
 
 
 # ----------------------------------------------------------------------------
@@ -373,7 +468,7 @@ def _js(o):
     return str(o)
 
 
-def main(folder, out, show=True, axes=None):
+def main(folder, out, show=True, axes=None, focale=None):
     global AXES
     AXES = axes
     os.makedirs(out, exist_ok=True)
@@ -381,15 +476,18 @@ def main(folder, out, show=True, axes=None):
     S, tf = attitude(d["fast"])
     vis = d["vision"].copy()
     tv_raw = vis.t.values
-    tv, T, kimg = regularize_times(tv_raw, vis["frame_id"].values)
+    tv_reg, T, kimg = regularize_times(tv_raw, vis["frame_id"].values)   # dates regularisees : statistiques seulement
+    tv = tv_raw                                                          # dates reelles de capture : synchronisation
+    t_prev, win_ok = window_starts(tv_raw, kimg, T)
+    dt_real = tv - t_prev                                                # intervalle reel entre captures (s)
     n_gap = int(kimg[-1] - len(kimg) + 1)
     Y = vis[CH].values
 
     # --- 1) retard + calibration ---------------------------------------------------------
     stuck = np.column_stack([stuck_values(Y[:, k]) for k in range(3)])    # (n,3) par canal
-    taus, cost, tau = lag_scan(S, tf, tv, Y, T, stuck, AXES)
-    P = rot_increments(S, tf, tv, tau, T)
-    move = np.linalg.norm(P, axis=1) > np.radians(MOVE_DEG)
+    taus, cost, tau = lag_scan(S, tf, tv, t_prev, win_ok, Y, stuck, AXES)
+    P = rot_increments(S, tf, tv, t_prev, tau)
+    move = (np.linalg.norm(P, axis=1) > np.radians(MOVE_DEG)) & win_ok
     valid = move[:, None] & ~stuck
     A, res, sig, axis = fit_channels(P, Y, valid, AXES)
     Afull = full_matrix(P, Y, valid)
@@ -416,7 +514,7 @@ def main(folder, out, show=True, axes=None):
     tm, me, mnorm, incl, head = mag_check(S, tf, d["mag"])
     ta, vacc, ae = lowpass_v_from_acc(S, tf, d["acc"])
     # correlation flux derote (par seconde) / vitesse accelerometre (repere IMU)
-    rate = resid / T
+    rate = resid / dt_real[:, None]                                          # flux derote par seconde (dates reelles)
     ia = np.interp(tv, ta, np.arange(len(ta)))
     vI = np.array([np.interp(tv, ta, vacc[:, j]) for j in range(3)]).T     # terrestre
     vIMU = np.array([S(np.clip(tv, tf[0], tf[-1]))[i].inv().apply(vI[i]) for i in range(len(tv))])
@@ -431,7 +529,7 @@ def main(folder, out, show=True, axes=None):
     rep = {
         "periode_vision_s": float(T),
         "images_perdues_estimees": n_gap,
-        "gigue_reception_ms_rms": float(1e3 * np.std(tv_raw - tv)),
+        "gigue_reception_ms_rms": float(1e3 * np.std(tv_raw - tv_reg)),
         "retard_vision_vs_gyro_s": float(tau),
         "images_en_mouvement": int(move.sum()),
         "axe_IMU_par_canal": {CH[k]: "xyz"[axis[k]] for k in range(3)},
@@ -459,8 +557,24 @@ def main(folder, out, show=True, axes=None):
     rep["qualite_vision_vs_residu_gyro"] = q_rep
     if q_bins:
         rep["taux_images_saines_par_quintile_de_cout"] = q_bins
-    t_rep, lat = timing_check(vis, tv_raw, tv, kimg, T)
+    t_rep, lat = timing_check(vis, tv_raw, tv_reg, kimg, T)
     rep["datation"] = t_rep
+    # --- intervalles reels et verification de la periode 3 (grille de capture du capteur) ---
+    okw = win_ok & np.isfinite(dt_real)
+    rep["intervalle_reel_entre_captures_ms"] = {"min": round(float(1e3 * dt_real[okw].min()), 1), "mediane": round(float(1e3 * np.median(dt_real[okw])), 1),
+                                                "max": round(float(1e3 * dt_real[okw].max()), 1)}
+    fid = kimg.astype(int)
+    cl = {}
+    for k in range(3):
+        sel = okw & (fid % 3 == k)
+        cl[str(k)] = {"dt_median_ms": round(float(1e3 * np.median(dt_real[sel])), 1) if sel.any() else None}
+        for c_, n_ in enumerate(CH):
+            m_ = sel & move & inl_ch[:, c_]
+            cl[str(k)][f"rapport_vision_gyro_{n_}"] = round(float(np.median(Y[m_, c_] / (P @ A[c_])[m_])), 2) if m_.sum() > 5 else None
+    rep["classes_modulo3_frame_id"] = cl     # apres correction les rapports doivent etre egaux entre classes
+    cum_rep, cum = cumulative_motion(S, tf, tv, tau, T, Y, A, axis, inl_ch, stuck, win_ok, focale)
+    if cum_rep:
+        rep["mouvement_cumule"] = cum_rep
     d_rep, d_cand = div_check(vis, tv, d["fast"], ta, vacc, vIMU, inlier)
     if d_rep:
         rep["zoom_div_correlation_spearman"] = d_rep
@@ -470,7 +584,10 @@ def main(folder, out, show=True, axes=None):
         json.dump(rep, fh, indent=2, ensure_ascii=False, default=_js)
 
     out_df = vis.copy()
-    out_df["t_reg"] = tv
+    out_df["t_reg"] = tv_reg
+    out_df["dt_real_s"] = dt_real
+    for k, n in enumerate(CH):
+        out_df[f"{n}_par_s"] = Y[:, k] / dt_real          # vitesses vision (px/s, deg/s ou rad x256 /s selon le canal)
     for j, n in enumerate("xyz"):
         out_df[f"gyro_phi_{n}_rad"] = P[:, j]
     for k, n in enumerate(CH):
@@ -548,6 +665,23 @@ def main(folder, out, show=True, axes=None):
     for a_ in ax.ravel(): a_.grid(alpha=.3)
     fig.tight_layout(); fig.savefig(os.path.join(out, "fig4_qualite_datation_zoom.png"), dpi=130)
 
+    # fig5 : mouvement cumule (orientation absolue depuis la premiere image), gyro / vision
+    if cum:
+        fig, ax = plt.subplots(3, 2, figsize=(14, 9), sharex=True)
+        sty = {"toutes": ("tab:red", "-"), "remplacees": ("tab:green", "-"), "nominale": ("tab:purple", "--")}
+        for j in range(3):
+            ch = CH[list(axis).index(j)]
+            ax[j, 0].plot(cum["t"], cum["gyro"][:, j], "k-", lw=2, label="gyro")
+            for nm, a_ in cum["vision"].items():
+                ax[j, 0].plot(cum["t"], a_[:, j], color=sty[nm][0], ls=sty[nm][1], lw=1, label=f"vision ({nm})")
+                ax[j, 1].plot(cum["t"], cum["erreur"][nm][:, j], color=sty[nm][0], ls=sty[nm][1], lw=1, label=nm)
+            ax[j, 0].set_ylabel(f"angle {'xyz'[j]} (deg)\n[canal {ch}]"); ax[j, 1].set_ylabel("vision - gyro (deg)")
+            ax[j, 0].grid(alpha=.3); ax[j, 1].grid(alpha=.3); ax[j, 1].axhline(0, color="k", lw=.5)
+        ax[0, 0].legend(fontsize=8, ncol=2); ax[0, 1].legend(fontsize=8)
+        ax[2, 0].set_xlabel("t (s)"); ax[2, 1].set_xlabel("t (s)")
+        fig.suptitle("Mouvement cumule depuis la premiere image (orientation absolue) : gyro vs vision"); fig.tight_layout()
+        fig.savefig(os.path.join(out, "fig5_mouvement_cumule.png"), dpi=130)
+
     if show:
         plt.show()
     plt.close("all")
@@ -563,6 +697,8 @@ if __name__ == "__main__":
     ap.add_argument("folder", nargs="?", default=DEFAULT_DIR)
     ap.add_argument("--out", default=None)
     ap.add_argument("--no-show", action="store_true")
+    ap.add_argument("--focale", type=float, default=None,
+                    help="focale nominale de la camera en pixels (QVGA) pour la courbe 'nominale' du mouvement cumule")
     ap.add_argument("--axes", default="prior",
                     help="'prior' (tx<-y, ty<-x, theta<-z), 'auto' (recherche) ou 'tx=y,ty=x,theta=z'")
     a = ap.parse_args()
@@ -572,4 +708,4 @@ if __name__ == "__main__":
         ax_ = None
     else:
         ax_ = dict(kv.split("=") for kv in a.axes.split(","))
-    main(a.folder, a.out or os.path.join(a.folder, "hybrid_out"), show=not a.no_show, axes=ax_)
+    main(a.folder, a.out or os.path.join(a.folder, "hybrid_out"), show=not a.no_show, axes=ax_, focale=a.focale)

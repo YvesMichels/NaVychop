@@ -5,6 +5,8 @@
 #include "transformation.h"
 #include "verification.h"
 #include "gaussian_dual_core.h"
+#include "motion_tracker.h"
+#include "vision_frame.h"
 
 #define LED_FLASH_PIN 4
 #define MAX_POINTS 266
@@ -18,6 +20,7 @@
                  0 = trame 0x42 d'origine (76 octets), compatible avec les outils actuels            */
 #define USE_GN_DIAG 1
 #define FRAME_V2    1
+#define FRAME_V3    1   /* 1 : trame 0x44 (mesures brutes + a priori de mouvement, voir TRAME_VISION_V3.md) ; prioritaire sur FRAME_V2 */
 
 // Buffers temporaires pour PSRAM
 static uint8_t (*psram_im_conv)[IDIM*JDIM] = nullptr;
@@ -227,6 +230,7 @@ void setup() {
 
     // initialisation du temps
     tps_0 = millis();
+    mt_reset();
 }
 
 void loop() {
@@ -239,7 +243,8 @@ void loop() {
     if (fb) {
         
         tps = millis() - tps_0;
-        t_capture_ms = (uint32_t)millis();
+        //t_capture_ms = (uint32_t)millis();
+        t_capture_ms = (uint32_t)(((uint64_t)fb->timestamp.tv_sec * 1000000ULL + fb->timestamp.tv_usec) / 1000ULL);
         s = esp_camera_sensor_get();
         uint16_t aec_value = s->status.aec_value;
         uint8_t agc_gain  = s->status.agc_gain;
@@ -272,7 +277,11 @@ void loop() {
         ind_tps = ind_tps + 1;
 
 #if USE_GN_DIAG
+#if FRAME_V3
+        init_cost = mt_init_reduced(points_ref_red, MAX_POINTS_R, im_conv_red, JDIM_R, IDIM_R, &p_red, 655360, &uniq_q8);
+#else
         init_cost = exhaustive_init_ex(points_ref_red, MAX_POINTS_R, im_conv_red, JDIM_R, IDIM_R, &p_red, 655360, &uniq_q8);
+#endif
 #else
         init_cost = exhaustive_init(points_ref_red, MAX_POINTS_R, im_conv_red, &p_red, 655360);
 #endif
@@ -331,7 +340,15 @@ void loop() {
         
         logs[ind_tps] = (int32_t) millis();
 
-#if FRAME_V2
+#if FRAME_V3
+        {
+            static vf_frame_t vf;
+            static uint8_t vf_buf[VF_MAX_SIZE];
+            mt_update(&p_red, &q_mot);
+            mt_fill_frame(&vf, (uint16_t)ind_im, t_capture_ms, &p_red, &q_mot);
+            Serial.write(vf_buf, vf_pack(&vf, vf_buf));
+        }
+#elif FRAME_V2
         send_transform_v2(&p_red, &q_mot, uniq_q8, (uint16_t)ind_im, t_capture_ms, logs);
 #else
         send_transform_and_cost(&p_red, init_cost, logs);

@@ -66,7 +66,8 @@ def _rays(p, f):
 def rot_from_params(p, f):
     """Rotation 3D (Kabsch) la plus proche du champ de déplacement mesuré par la similitude.
     Évite le biais de perspective qu'aurait la conversion directe tx -> atan(tx / f)."""
-    q = vd.apply_matrix(vd.algo_matrix(p), GRID)
+    tx, ty, th, _ = vd.matrix_to_params(vd.algo_matrix(p), vp=C)     # le zoom (avance) est centré sur le point principal
+    q = vd.apply_matrix(vd.sim_matrix(tx, ty, th, 0.0, vp=C), GRID)  # on le retire : il n'est pas une rotation
     U, _, Vt = np.linalg.svd(_rays(q, f).T @ _rays(GRID, f))
     return U @ np.diag([1, 1, np.linalg.det(U @ Vt)]) @ Vt
 

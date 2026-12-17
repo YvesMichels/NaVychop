@@ -577,10 +577,27 @@ def main():
     ap.add_argument("--nmax", type=int, default=50, help="images clés mémorisées")
     ap.add_argument("--ncand", type=int, default=4, help="références testées par image (1 précédente + clés)")
     ap.add_argument("--sigma0", type=float, default=0.25, help="bruit d'une estimation (°)")
+    ap.add_argument("--mode", choices=("embarque", "libre"), default="embarque",
+                    help="embarque : contraintes de la carte (≤ --max-desc descentes, âge borné, a priori) ; libre : sans contrainte")
+    ap.add_argument("--age-max", type=int, default=100, help="[embarque] âge maximal d'une image clé (images) : 50 ou 100")
+    ap.add_argument("--max-desc", type=int, default=4, help="[embarque] descentes de gradient complètes sur images clés par image")
+    ap.add_argument("--no-prior-grid", action="store_true", help="[embarque] grille initiale non centrée sur les a priori")
+    ap.add_argument("--no-div-prior", action="store_true", help="[embarque] pas de zoom initial prédit par les zooms passés")
+    ap.add_argument("--rapide", type=float, default=-1.0, metavar="SEUIL",
+                    help="[embarque] estimation 1 image : mini-grille a priori seule si coût normalisé ≤ SEUIL (ex. 0.02) ; -1 = désactivé")
+    ap.add_argument("--adaptatif", action="store_true", help="[embarque] 1 seule image clé testée quand l'incertitude est < 1,5°")
+    ap.add_argument("--vol", action="store_true", help="vol simulé avec avance continue (zoom), vérité connue")
+    ap.add_argument("--zoom", type=float, default=0.003, help="[--vol] zoom par image (avance / distance)")
+    ap.add_argument("--derive", type=float, default=0.0, help="[--vol] dérive de lacet (°/image)")
     a = ap.parse_args()
     vc.GN_FULL = a.gn4
 
-    if a.simu:
+    zt = None
+    if a.vol:
+        import tracker_embarque as te
+        imgs, truth, zt = te.simulate_flight(a.graine, a.images, a.focale, a.amplitude, a.zoom, a.derive)
+        idxs = list(range(len(imgs)))
+    elif a.simu:
         imgs, truth = em.simulate(a.graine, a.images, a.focale, a.amplitude)
         idxs = list(range(len(imgs)))
     elif a.dossier and os.path.isdir(a.dossier):
@@ -594,7 +611,13 @@ def main():
     t = time.time()
     chain, _, st1 = em.track(imgs, (1,), a.focale, cache=cache)
     fixed, _, st4 = em.track(imgs, (1, 5, 10, 50), a.focale, cache=cache)
-    tr = run_keyframes(imgs, idxs, cache, a.focale, nmax=a.nmax, ncand=a.ncand, s0=a.sigma0)
+    if a.mode == "embarque":
+        import tracker_embarque as te
+        tr = te.run_embedded(imgs, idxs, cache, a.focale, nmax=min(max(a.nmax, 20), 50), age_max=a.age_max,
+                             max_desc=a.max_desc, prior_grid=not a.no_prior_grid, div_prior=not a.no_div_prior,
+                             fast_cr=a.rapide, adaptive=a.adaptatif, s0=a.sigma0)
+    else:
+        tr = run_keyframes(imgs, idxs, cache, a.focale, nmax=a.nmax, ncand=a.ncand, s0=a.sigma0)
     print(f"suivi terminé en {time.time() - t:.0f} s ; images clés créées : {sum(l['new_kf'] for l in tr.log)}")
     t = time.time()
     smooth = smooth_graph(tr)
@@ -638,6 +661,13 @@ def main():
     if a.png and not a.anim:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    if a.mode == "embarque":
+        import tracker_embarque as te
+        te.print_budget(tr, evals["chain"], a.max_desc)
+        bf = te.budget_figure(tr, evals["chain"], a.max_desc, a.age_max, zt)
+        if a.png:
+            bf.savefig(os.path.splitext(a.png)[0] + "_budget.png", dpi=110)
+            print("enregistré :", os.path.splitext(a.png)[0] + "_budget.png")
     dash = Dashboard(idxs, imgs, tr, chain, fixed, smooth, closures, anchors)
     if a.png:
         dash.draw(len(imgs) - 1)

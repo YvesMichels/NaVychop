@@ -148,3 +148,55 @@ OpenCV vers la première image), chaînage (référence utilisée par chaque ima
 images clés), incertitude et profondeur de chaînage, erreurs sur fermetures. En rejeu : espace = pause, ← → = image
 par image, q = quitter. Les ancrages et fermetures sont des mesures OpenCV, pas une vérité absolue.
 `--cache` évite de recalculer les fermetures (plusieurs minutes). Le σ affiché est indicatif (corrélations ignorées).
+
+## Suivi par images clés sous contraintes embarquées (tracker_embarque.py)
+
+Contraintes : 20–50 images clés (signatures de points), au plus 4 descentes complètes sur images clés par image,
+grille initiale centrée sur les mouvements passés, zoom (div) initial prédit par les zooms passés, âge maximal
+d'une image clé (50 ou 100 images).
+
+    python etude_absolu.py DOSSIER --debut 34 --cache fermetures.pkl --png sortie.png      # --mode embarque (défaut)
+    python etude_absolu.py --vol --images 200 --zoom 0.003 --png vol.png                   # vol simulé, avance continue
+    python bench_embarque.py DOSSIER --debut 34 --cache fermetures.pkl                      # tableau de variantes
+
+Options : --age-max 50|100, --nmax 20..50, --max-desc 4, --no-prior-grid, --no-div-prior, --rapide SEUIL,
+--adaptatif, --mode libre (ancienne version sans contrainte). Sorties : tableau de bord habituel + `*_budget.png`
+(zoom estimé, descentes/image avec limite, évaluations grilles/descentes, mémoire et incertitude).
+
+Principes : zoom cumulé z par image, div initial = exp(z_prédit − z_clé) − 1 (borné, testé avec div = 0, le meilleur
+coût initial gagne) ; mini-grilles 3×3×3 centrées sur la rotation prédite ; 1 descente réservée à la relocalisation
+(grille 5×5×5 centrée sur « pas de mouvement » avec le zoom prédit, confirmation par 2 détections) ; images clés
+périmées supprimées. rot_from_params (etude_multiref) retire désormais le zoom autour du point principal.
+Limites : temps estimé ∝ évaluations (non mesuré sur la carte) ; résultats réels issus d'une seule séquence,
+sensibles à l'événement de perte (~images 115–135).
+
+## Cap d'une caméra pointée vers le sol (etude_nadir.py)
+
+    python etude_nadir.py --hauteurs 20 35 50 --fps 2 --images 80 --graines 3 [--inclinaison 0]
+
+Vol simulé en translation parallèle au sol (`simulate_flight(..., lateral = v / (fps·h), tilt_scale)`), cap vrai
+= rotation de la jacobienne sol → image (`truth_heading`). `EmbeddedTracker(nadir=True)` : l'orientation 3D (prédiction
+seulement) suit le chaînage 1 image ; les images clés n'alimentent que le cap ψ = ψ_réf + θ (consensus ancré sur
+l'estimation 1 image). Résultats (3 graines, 80 images) : chaînage seul 0,2–0,4° d'erreur de cap sans inclinaison,
+≈4–13° avec tangage/roulis de ±3° (couplage inclinaison × décalage) ; images clés sans gain (recouvrement perdu en
+4–11 images ; au-delà, estimations fausses mais « valides »).
+
+## Trame vision → navigation 0x44 (vision_frame.py / vision_frame.h / TRAME_VISION_V3.md)
+
+Mesures brutes (tx, ty, θ, div, coût, points valides) de l'image précédente et de ≤ 4 images clés, cap interne,
+quantité de texture ; 89 octets au plus. `python vision_frame.py` : aller-retour et égalité octet pour octet avec le C
+(compile `vision_frame_test.c` avec gcc).
+
+## Étape 3a : module C++ du suivi à une image avec a priori (../vision_cpp)
+
+Fichiers nouveaux (aucun fichier existant modifié) : `motion_tracker.h/.cpp`, `vision_frame.h` ; `main.cpp` est la copie de
+src4/main.cpp avec le raccordement (`main_v3.patch`, option `FRAME_V3`). Principe : grille d'origine 125 candidats + mini-grille
+3×3×3 centrée sur le mouvement de l'image précédente (translation, rotation, zoom), le meilleur coût gagne ; trame 0x44.
+
+    python verif_tracker.py ../vision_cpp --vol --max 40          # vol simulé
+    python verif_tracker.py ../vision_cpp DOSSIER_IMAGES --max 100 # images réelles
+
+Compile le C++ avec bouchons (g++) et compare les trames octet pour octet à `tracker_ref.py` : 0 écart sur 40 images simulées
+et 100 images réelles. Gain mesuré (vol simulé 70 px/image, 20 m) : 37 images perdues sur 70 → 0, erreur de cap 16,8° → 0,33°
+sans inclinaison ; pas de changement à 28–40 px/image. Coût : +27 évaluations de points × 102 (≈ +20 % de la grille).
+Non testé : compilation avec la chaîne ESP32, temps d'exécution sur la carte.
